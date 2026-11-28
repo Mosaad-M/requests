@@ -14,7 +14,7 @@ from h2 import (
     H2_DATA, H2_HEADERS, H2_CONTINUATION, H2_SETTINGS,
     H2_PING, H2_GOAWAY, H2_RST_STREAM, H2_WINDOW_UPDATE,
     H2_FLAG_END_STREAM, H2_FLAG_END_HEADERS, H2_FLAG_ACK, H2_FLAG_PRIORITY,
-    H2_SETTING_MAX_FRAME_SIZE, H2_SETTING_INITIAL_WINDOW_SIZE,
+    H2_SETTING_MAX_FRAME_SIZE, H2_SETTING_INITIAL_WINDOW_SIZE, H2_RECV_WINDOW,
     H2_SETTING_HEADER_TABLE_SIZE,
     h2_frame_encode, h2_frame_decode,
     h2_client_preface_bytes, h2_make_initial_settings,
@@ -51,6 +51,7 @@ struct Http2Conn(Movable):
     var _peer_max_frame_size: Int          # from peer SETTINGS_MAX_FRAME_SIZE
     var _peer_initial_window: Int          # from peer SETTINGS_INITIAL_WINDOW_SIZE
     var _conn_window:         Int          # outbound connection-level flow-control window
+    var _recv_unacked:        Int          # DATA bytes received but not yet credited back
     var _peer_max_concurrent: Int          # from peer SETTINGS_MAX_CONCURRENT_STREAMS
     var _goaway:              Bool         # peer sent GOAWAY: open no new streams, drop after use
     var _timeout_ms:        Int          # per-read socket timeout in ms (restored after a deadline)
@@ -69,6 +70,7 @@ struct Http2Conn(Movable):
         self._peer_max_frame_size = 16384
         self._peer_initial_window = 65535
         self._conn_window         = 65535
+        self._recv_unacked        = 0
         self._peer_max_concurrent = 100
         self._goaway              = False
         self._timeout_ms        = 30_000
@@ -81,6 +83,7 @@ struct Http2Conn(Movable):
         self._peer_max_frame_size = move._peer_max_frame_size
         self._peer_initial_window = move._peer_initial_window
         self._conn_window         = move._conn_window
+        self._recv_unacked        = move._recv_unacked
         self._peer_max_concurrent = move._peer_max_concurrent
         self._goaway              = move._goaway
         self._timeout_ms        = move._timeout_ms
@@ -171,8 +174,12 @@ def h2_preface_and_settings_exchange(mut conn: Http2Conn) raises:
         Error if the TLS connection closes before server SETTINGS is received.
     """
     # Send 24-byte client connection preface magic + initial SETTINGS frame
-    _ = conn._tls.send(h2_client_preface_bytes())
-    _ = conn._tls.send(h2_frame_encode(h2_make_initial_settings()))
+    # One write: streams start with H2_RECV_WINDOW, but the connection window
+    # can only grow by WINDOW_UPDATE.
+    var hello = h2_client_preface_bytes()
+    hello.extend(h2_frame_encode(h2_make_initial_settings()))
+    hello.extend(h2_frame_encode(h2_make_window_update(0, H2_RECV_WINDOW - 65535)))
+    _ = conn._tls.send(hello)
 
     # Server SETTINGS exchange — skip WINDOW_UPDATE or other frames that may
     # arrive before the server's SETTINGS (RFC 7540 §3.5 allows this)
@@ -403,6 +410,7 @@ def h2_request_many(
     var swin     = List[Int]()     # outbound stream window
     var got_hdrs = List[Bool]()    # final (non-1xx) response headers seen
     var hsize    = List[Int]()     # decoded header bytes kept per stream (trailers included)
+    var sunacked = List[Int]()     # DATA bytes per stream not yet credited back
     var total    = 0               # body bytes held across the batch
     for _ in range(n):
         out.append(H2Response())
@@ -412,6 +420,7 @@ def h2_request_many(
         swin.append(0)
         got_hdrs.append(False)
         hsize.append(0)
+        sunacked.append(0)
 
     var first_id  = conn._next_stream
     var nstart    = 0               # streams opened so far; stream id of i is first_id + 2*i
@@ -559,10 +568,18 @@ def h2_request_many(
             # padding is not data (RFC 9113 §6.1), but counts for flow control
             var data_len = len(f.payload)
             var ends = Int(f.flags) & Int(H2_FLAG_END_STREAM) != 0
+            # Credit the peer back in half-window steps, so it never waits for us
+            # and we send one small frame per 2 MiB instead of two per 16 KiB.
             if data_len > 0:
-                _send_frame(conn, h2_make_window_update(0, data_len))
+                conn._recv_unacked += data_len
+                if conn._recv_unacked >= H2_RECV_WINDOW // 2:
+                    _send_frame(conn, h2_make_window_update(0, conn._recv_unacked))
+                    conn._recv_unacked = 0
                 if idx >= 0 and not done[idx] and not ends:
-                    _send_frame(conn, h2_make_window_update(sid, data_len))
+                    sunacked[idx] += data_len
+                    if sunacked[idx] >= H2_RECV_WINDOW // 2:
+                        _send_frame(conn, h2_make_window_update(sid, sunacked[idx]))
+                        sunacked[idx] = 0
             if idx >= 0 and not done[idx]:
                 var b = h2_content_bounds(f)
                 var over_total = max_total > 0 and total + (b[1] - b[0]) > max_total
@@ -579,8 +596,7 @@ def h2_request_many(
                         uploading -= 1
                 else:
                     total += b[1] - b[0]
-                    for k in range(b[0], b[1]):
-                        out[idx].body.append(f.payload[k])
+                    out[idx].body.extend(Span(f.payload)[b[0]:b[1]])
                     if ends:
                         done[idx] = True
                         ndone += 1

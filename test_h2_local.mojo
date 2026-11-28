@@ -17,6 +17,7 @@ from hpack import HpackHeader, HpackDynTable, hpack_encode_block, hpack_decode_b
 from h2_conn import (
     Http2Conn,
     H2Request,
+    H2Response,
     h2_preface_and_settings_exchange,
     h2_request,
     h2_request_many,
@@ -27,6 +28,9 @@ comptime NORMAL = "https://localhost:18443"
 comptime LIMITED = "https://localhost:18444"
 comptime GOAWAY = "https://localhost:18445"
 comptime TLS12 = "https://localhost:18446"
+comptime RAW_PORT = 18447   # h2_raw_peer.py: hand-written frames, own flow-control books
+comptime RECV_WINDOW = 4194304
+comptime CREDIT_SLACK = 2 * 1048576 + 16384   # unacknowledged DATA stays under half a window plus a frame
 
 
 def assert_eq(actual: Int, expected: Int, label: String) raises:
@@ -396,6 +400,113 @@ def test_large_download_with_flow_control() raises:
     var r = c.get(NORMAL + "/large?kb=600")
     assert_eq(r.status_code, 200, "status")
     assert_eq(r.body.byte_length(), 600 * 1024, "all 600 KB arrived")
+
+
+def test_download_past_the_receive_window() raises:
+    # Our advertised stream and connection windows are 4 MiB: 10 MiB only
+    # arrives if the client credits the peer back (in half-window steps).
+    var c = local_client()
+    var r = c.get(NORMAL + "/large?kb=10240")
+    assert_eq(r.status_code, 200, "status")
+    assert_eq(r.body.byte_length(), 10240 * 1024, "all 10 MiB arrived")
+
+
+def test_many_streams_past_the_connection_window() raises:
+    # Each stream stays under the half-window credit threshold (no stream
+    # WINDOW_UPDATE is sent), but together they pass the 4 MiB connection
+    # window, so only the connection-level credit keeps the data flowing.
+    # A stalled stream would be retried on a new connection after 30 s, so the
+    # deadline and the connection count are what catch a missing credit.
+    var c = local_client()
+    c.total_timeout_secs = 15
+    var urls = List[String]()
+    for _ in range(8):
+        urls.append(NORMAL + "/large?kb=1024")
+    var rs = c.get_many(urls)
+    for i in range(8):
+        assert_eq(rs[i].body.byte_length(), 1024 * 1024, "body " + String(i) + " complete")
+    assert_eq(c.connections_opened, 1, "one connection carried all 8")
+
+
+def raw_get(mut conn: Http2Conn, path: String, max_body: Int = 104857600) raises -> H2Response:
+    var reqs = List[H2Request]()
+    reqs.append(req(path, RAW_PORT))
+    var rs = h2_request_many(conn, reqs, max_body)
+    return rs[0].copy()
+
+
+def field(text: String, key: String) raises -> Int:
+    """The integer after `key=` in "a=1;b=2"."""
+    for part in text.split(";"):
+        var kv = part.split("=")
+        if String(kv[0]) == key:
+            return Int(String(kv[1]))
+    raise Error("no field " + key + " in " + text)
+
+
+def check_credit(text: String, label: String, stream: Bool = True) raises:
+    """The client credited the peer back what it received: never more, and
+    less only by the unacknowledged tail (under half a window plus a frame)."""
+    var sent = field(text, "sent")
+    var credited = field(text, "inc0") - (RECV_WINDOW - 65535)   # minus the raise sent with the preface
+    assert_true(credited <= sent, label + ": connection credit " + String(credited) + " exceeds the " + String(sent) + " bytes received")
+    assert_true(sent - credited <= CREDIT_SLACK, label + ": connection credit " + String(credited) + " lags the " + String(sent) + " bytes received")
+    if not stream:
+        return   # the client reset that stream, so it owes it no credit
+    var s1_sent = field(text, "s1_sent")
+    var s1_inc = field(text, "s1_inc")
+    assert_true(s1_inc <= s1_sent, label + ": stream credit " + String(s1_inc) + " exceeds the " + String(s1_sent) + " bytes received")
+    assert_true(s1_sent - s1_inc <= CREDIT_SLACK, label + ": stream credit " + String(s1_inc) + " lags the " + String(s1_sent) + " bytes received")
+
+
+def test_preface_settings_and_window_raise_in_one_write() raises:
+    # SSL_read returns one record, so the peer sees how the bytes were written:
+    # preface (24) + SETTINGS (9 + 24) + WINDOW_UPDATE (13) = 70 bytes in one record.
+    var conn = raw_conn(RAW_PORT)
+    var r = raw_get(conn, "/info")
+    assert_str(String(unsafe_from_utf8=r.body.copy()), "first=70:4,8", "first record")
+
+
+def test_credit_is_exact_for_a_large_download() raises:
+    # Over-crediting (a counter that is not reset) or under-crediting shows in
+    # the peer's books, which the 10 MiB download does not otherwise reveal.
+    var conn = raw_conn(RAW_PORT)
+    var r = raw_get(conn, "/large?kb=10240")
+    assert_eq(len(r.body), 10240 * 1024, "all 10 MiB arrived")
+    var c = raw_get(conn, "/credits")
+    check_credit(String(unsafe_from_utf8=c.body.copy()), "10 MiB")
+
+
+def test_padding_is_not_data_but_is_credited() raises:
+    # 20000 frames with 1 content byte and 255 bytes of padding are 4.9 MiB of
+    # flow control: past the 4 MiB window, so a client that credits only the
+    # content stalls the peer (which then drops the connection after 10 s).
+    var conn = raw_conn(RAW_PORT)
+    var r = raw_get(conn, "/padded?n=20000")
+    assert_eq(len(r.body), 20000, "only the content bytes, no padding")
+    for i in range(20000):
+        if r.body[i] != UInt8(97 + i % 26):
+            raise Error("content byte " + String(i) + " wrong")
+    var c = raw_get(conn, "/credits")
+    var text = String(unsafe_from_utf8=c.body.copy())
+    assert_eq(field(text, "sent"), 20000 * 257, "peer sent 20000 padded frames")
+    check_credit(text, "padded")
+
+
+def test_peer_that_ignores_the_window_is_capped() raises:
+    # The peer sends 6 MiB at once into a 4 MiB window. Nothing in the client
+    # enforces the window, so the response cap is what bounds memory: the stream
+    # fails at 1 MiB, and the rest is read and credited by the next call.
+    var conn = raw_conn(RAW_PORT)
+    var r = raw_get(conn, "/overrun?mb=6", 1048576)
+    assert_true(r.error.byte_length() > 0, "the overrunning stream fails")
+    assert_true("exceeds size limit" in r.error, "fails on the size limit: " + r.error)
+    assert_true(len(r.body) <= 1048576, "no more than the cap is kept")
+    _ = raw_get(conn, "/info")   # the peer reads our credits only between answers
+    var c = raw_get(conn, "/credits")
+    var text = String(unsafe_from_utf8=c.body.copy())
+    assert_true(field(text, "sent") >= 6 * 1048576, "peer sent all 6 MiB")
+    check_credit(text, "overrun", stream=False)
 
 
 def test_upload_respects_flow_control() raises:
@@ -768,6 +879,12 @@ def main() raises:
     run_test[test_request_many_invalid_method_sends_nothing]("request_many: invalid method sends nothing", passed, failed)
     run_test[test_session_request_many_merges_session_headers]("Session.request_many merges session headers", passed, failed)
     run_test[test_large_download_with_flow_control]("600 KB download", passed, failed)
+    run_test[test_download_past_the_receive_window]("10 MiB download passes the 4 MiB window", passed, failed)
+    run_test[test_many_streams_past_the_connection_window]("8 x 1 MiB streams pass the connection window", passed, failed)
+    run_test[test_preface_settings_and_window_raise_in_one_write]("preface, SETTINGS and window raise go out in one write", passed, failed)
+    run_test[test_credit_is_exact_for_a_large_download]("credit matches the bytes received (10 MiB)", passed, failed)
+    run_test[test_padding_is_not_data_but_is_credited]("padded DATA: content decoded, padding credited", passed, failed)
+    run_test[test_peer_that_ignores_the_window_is_capped]("peer that ignores the window hits the response cap", passed, failed)
     run_test[test_upload_respects_flow_control]("uploads 1 B .. 200 KB respect flow control", passed, failed)
     run_test[test_interim_response_skipped]("1xx interim response skipped", passed, failed)
     run_test[test_trailers_do_not_break_response]("trailers do not break the response", passed, failed)

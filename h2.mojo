@@ -753,13 +753,19 @@ def h2_write_frames(frames: List[Http2Frame]) -> List[UInt8]:
     return out^
 
 
+# Receive window we advertise per stream and (by a WINDOW_UPDATE after the
+# preface) for the connection. With the default 65535 a server stalls after
+# four frames until our WINDOW_UPDATE makes the round trip.
+comptime H2_RECV_WINDOW = 4 << 20
+
+
 def h2_make_initial_settings() -> Http2Frame:
     """Build the client's initial SETTINGS frame with sensible defaults.
 
     Parameters:
         HEADER_TABLE_SIZE    = 65536  (larger dynamic table)
         ENABLE_PUSH          = 0      (server push refused)
-        INITIAL_WINDOW_SIZE  = 65535  (max initial window)
+        INITIAL_WINDOW_SIZE  = H2_RECV_WINDOW (4 MiB)
         MAX_FRAME_SIZE       = 16384  (minimum allowed per RFC)
 
     Returns:
@@ -769,7 +775,7 @@ def h2_make_initial_settings() -> Http2Frame:
     var vals = List[Int]()
     ids.append(H2_SETTING_HEADER_TABLE_SIZE);   vals.append(65536)
     ids.append(H2_SETTING_ENABLE_PUSH);         vals.append(0)
-    ids.append(H2_SETTING_INITIAL_WINDOW_SIZE); vals.append(65535)
+    ids.append(H2_SETTING_INITIAL_WINDOW_SIZE); vals.append(H2_RECV_WINDOW)
     ids.append(H2_SETTING_MAX_FRAME_SIZE);      vals.append(16384)
     return h2_make_settings_frame(ids, vals)
 
