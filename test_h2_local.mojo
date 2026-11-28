@@ -398,6 +398,32 @@ def test_large_download_with_flow_control() raises:
     assert_eq(r.body.byte_length(), 600 * 1024, "all 600 KB arrived")
 
 
+def test_download_past_the_receive_window() raises:
+    # Our advertised stream and connection windows are 4 MiB: 10 MiB only
+    # arrives if the client credits the peer back (in half-window steps).
+    var c = local_client()
+    var r = c.get(NORMAL + "/large?kb=10240")
+    assert_eq(r.status_code, 200, "status")
+    assert_eq(r.body.byte_length(), 10240 * 1024, "all 10 MiB arrived")
+
+
+def test_many_streams_past_the_connection_window() raises:
+    # Each stream stays under the half-window credit threshold (no stream
+    # WINDOW_UPDATE is sent), but together they pass the 4 MiB connection
+    # window, so only the connection-level credit keeps the data flowing.
+    # A stalled stream would be retried on a new connection after 30 s, so the
+    # deadline and the connection count are what catch a missing credit.
+    var c = local_client()
+    c.total_timeout_secs = 15
+    var urls = List[String]()
+    for _ in range(8):
+        urls.append(NORMAL + "/large?kb=1024")
+    var rs = c.get_many(urls)
+    for i in range(8):
+        assert_eq(rs[i].body.byte_length(), 1024 * 1024, "body " + String(i) + " complete")
+    assert_eq(c.connections_opened, 1, "one connection carried all 8")
+
+
 def test_upload_respects_flow_control() raises:
     # The server's stream window is 16384 and the connection window 65535:
     # 200 KB cannot go out without waiting for WINDOW_UPDATEs.
@@ -768,6 +794,8 @@ def main() raises:
     run_test[test_request_many_invalid_method_sends_nothing]("request_many: invalid method sends nothing", passed, failed)
     run_test[test_session_request_many_merges_session_headers]("Session.request_many merges session headers", passed, failed)
     run_test[test_large_download_with_flow_control]("600 KB download", passed, failed)
+    run_test[test_download_past_the_receive_window]("10 MiB download passes the 4 MiB window", passed, failed)
+    run_test[test_many_streams_past_the_connection_window]("8 x 1 MiB streams pass the connection window", passed, failed)
     run_test[test_upload_respects_flow_control]("uploads 1 B .. 200 KB respect flow control", passed, failed)
     run_test[test_interim_response_skipped]("1xx interim response skipped", passed, failed)
     run_test[test_trailers_do_not_break_response]("trailers do not break the response", passed, failed)

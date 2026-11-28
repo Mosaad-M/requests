@@ -1012,6 +1012,15 @@ def test_initial_settings() raises:
     assert_eq_int(len(f.payload) % 6, 0, "payload multiple of 6")
     if len(f.payload) == 0:
         raise Error("initial SETTINGS must have at least one parameter")
+    # INITIAL_WINDOW_SIZE (id 4) is the 4 MiB receive window the client credits back in halves
+    var found = False
+    for i in range(0, len(f.payload), 6):
+        if Int(f.payload[i]) == 0 and Int(f.payload[i + 1]) == H2_SETTING_INITIAL_WINDOW_SIZE:
+            var v = (Int(f.payload[i + 2]) << 24) | (Int(f.payload[i + 3]) << 16) | (Int(f.payload[i + 4]) << 8) | Int(f.payload[i + 5])
+            assert_eq_int(v, 4194304, "INITIAL_WINDOW_SIZE")
+            found = True
+    if not found:
+        raise Error("INITIAL_WINDOW_SIZE missing from the initial SETTINGS")
 
 
 # ── main ─────────────────────────────────────────────────────────────────────
