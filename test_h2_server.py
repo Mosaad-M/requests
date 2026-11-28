@@ -6,6 +6,8 @@ Three listeners on localhost:
   18446  like 18443 but TLS 1.2 only (ALPN h2 answered in the ServerHello)
   18445  sends GOAWAY (last stream = 3rd) when the 4th request arrives, and never
          answers requests after that
+  18447  h2_raw_peer.py: writes frames by hand to check what the client sends and
+         how it copes with a peer that breaks flow control
 
 Paths (all ports; ?ms= delays the response without blocking other streams):
   /n/<i>             200, body "resp-<i>"
@@ -44,6 +46,7 @@ import h2.connection
 import h2.events
 import h2.exceptions
 import h2.settings
+import h2_raw_peer
 from hyperframe.frame import GoAwayFrame
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -320,7 +323,14 @@ def main():
     ensure_certs()
     for port, mode in ((PORT_NORMAL, "normal"), (PORT_LIMITED, "limited"), (PORT_GOAWAY, "goaway"), (PORT_TLS12, "normal")):
         threading.Thread(target=run, args=(port, mode, port == PORT_TLS12), daemon=True).start()
-    print("h2 test server on", PORT_NORMAL, PORT_LIMITED, PORT_GOAWAY, PORT_TLS12, flush=True)
+    def raw_ctx():
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(CERT, KEY)
+        ctx.set_alpn_protocols(["h2"])
+        return ctx
+
+    threading.Thread(target=h2_raw_peer.run, args=(raw_ctx,), daemon=True).start()
+    print("h2 test server on", PORT_NORMAL, PORT_LIMITED, PORT_GOAWAY, PORT_TLS12, h2_raw_peer.PORT_RAW, flush=True)
     try:
         while True:
             time.sleep(3600)

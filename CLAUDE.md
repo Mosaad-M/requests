@@ -35,14 +35,14 @@ flatbuffers ──► arrow ──► fhir-arrow, hl7-arrow, 1brc_arrow
 | `psl.mojo` | Curated public-suffix list for cookie domain checks |
 | `main.mojo` | Demo (needs internet) |
 | `bench_profile.mojo`, `bench_h2.mojo` | Benchmarks (`bench_h2` needs the local test servers) |
-| `test_*.mojo`, `test_*server.py`, `certs/` | Tests and their servers; `certs/` (git-ignored) holds a throwaway test CA and localhost cert that `test_h2_server.py` generates with openssl on first run; never commit it |
+| `test_*.mojo`, `test_*server.py`, `h2_raw_peer.py`, `certs/` | Tests and their servers; `certs/` (git-ignored) holds a throwaway test CA and localhost cert that `test_h2_server.py` generates with openssl on first run; never commit it |
 
 ## Build & Test
 
 ```bash
 pixi run run               # demo
 pixi run test              # test_resilience (45) + test_framing (51) + test_client (144 HTTP + 4 HTTPS) against test_server.py
-pixi run test-h2-local     # 41 HTTP/2 tests against test_h2_server.py (python `h2` package, ports 18443-18446; 18446 is TLS 1.2 only)
+pixi run test-h2-local     # 47 HTTP/2 tests against test_h2_server.py (python `h2` package, ports 18443-18446; 18446 is TLS 1.2 only) and h2_raw_peer.py (port 18447, hand-written frames)
 pixi run test-alpn         # 1: HTTPS server answering no ALPN protocol gets HTTP/1.1 on one connection (test_alpn_fallback.mojo, alpn_test_server.py)
 pixi run test-hpack        # 130
 pixi run test-h2           # 70 (framing)
