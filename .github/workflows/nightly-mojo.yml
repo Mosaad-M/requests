@@ -52,6 +52,8 @@ jobs:
 
       - name: HTTP/2 local-server tests
         run: pixi run test-h2-local
+      - name: HTTP/1.1 multi-connection tests
+        run: pixi run test-h1-multi
 
       - name: ALPN fallback
         run: pixi run test-alpn

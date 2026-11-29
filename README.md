@@ -169,7 +169,7 @@ one the client cannot decode.
 ## Requirements
 
 - Mojo >= 1.2.0
-- [tls](https://github.com/Mosaad-M/tls) >= 1.12.0, [tcp](https://github.com/Mosaad-M/tcp) >= 2.2.0,
+- [tls](https://github.com/Mosaad-M/tls) >= 1.13.0, [tcp](https://github.com/Mosaad-M/tcp) >= 2.2.2,
   [url](https://github.com/Mosaad-M/url) >= 1.2.0 and [json](https://github.com/Mosaad-M/json) >= 3.1.0,
   all pure Mojo and installed by [mojo-pkg](https://github.com/Mosaad-M/mojo-pkg)
 - No C compiler or linker flags
@@ -179,6 +179,7 @@ one the client cannot decode.
 ```bash
 pixi run test            # resilience (46) + framing (51) + client (144 HTTP, 4 HTTPS)
 pixi run test-h2-local   # HTTP/2 against a local server (47); needs the python `h2` package (pixi installs it)
+pixi run test-h1-multi   # request_many over several HTTP/1.1 connections (41), against a local peer
 pixi run test-hpack      # 130
 pixi run test-h2         # 70
 ```

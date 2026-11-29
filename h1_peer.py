@@ -51,7 +51,8 @@ def body_byte(i):
     return (i * 7 + 13) % 251
 
 
-BODY = bytes(body_byte(i) for i in range(4 << 20))
+_PATTERN = bytes(body_byte(i) for i in range(251))  # body_byte has period 251
+BODY = (_PATTERN * ((4 << 20) // 251 + 1))[:4 << 20]
 
 lock = threading.Lock()
 stats = {"accepted": 0, "inflight": 0, "max_inflight": 0, "requests": 0}
