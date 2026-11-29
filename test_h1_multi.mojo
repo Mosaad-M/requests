@@ -6,13 +6,16 @@
 #
 # ============================================================================
 
-from std.time import perf_counter_ns
+from std.time import perf_counter_ns, sleep
 from crypto.cert import X509Cert, cert_parse
 from crypto.pem import pem_decode
 from http_client import HttpClient, HttpHeaders, HttpResponse, Request
 
 comptime TLS = "https://localhost:18448"
 comptime PLAIN = "http://127.0.0.1:18449"
+comptime CAPPED_TLS = "https://localhost:18450"   # the same peer, at most 3 connections at once
+comptime CAPPED_PLAIN = "http://127.0.0.1:18451"
+comptime PROXY = "http://127.0.0.1:18081"
 
 
 def assert_eq(actual: Int, expected: Int, label: String) raises:
@@ -404,6 +407,79 @@ def check_private_addresses_are_refused(base: String) raises:
     assert_true(c.connections_opened <= 1, "no extra connections were opened")
 
 
+def check_idle_list(base: String) raises:
+    # 8 connections: four fit the pool slots, four wait in the idle list. The
+    # next batch must find all eight; once they expire it opens new ones.
+    var c = client(8)
+    var reqs = List[Request]()
+    for i in range(16):
+        reqs.append(range_req(base, i * 100, 100, "?ms=100"))
+    var rs = c.request_many(reqs)
+    var opened = c.connections_opened
+    assert_true(opened <= 8, "at most 8 connections, opened " + String(opened))
+    rs = c.request_many(reqs)
+    assert_eq(c.connections_opened, opened, "the second batch finds the idle connections too")
+    for i in range(16):
+        check_range(rs[i], i * 100, 100, "second batch " + String(i))
+    c.pool_idle_timeout_secs = 1
+    sleep(2.2)
+    rs = c.request_many(reqs)
+    assert_true(c.connections_opened >= opened + 8, "every expired connection is replaced: " + String(c.connections_opened) + " after " + String(opened))
+    for i in range(16):
+        check_range(rs[i], i * 100, 100, "third batch " + String(i))
+
+
+def check_through_a_proxy(base: String) raises:
+    # Loopback is refused by default, and a proxied target is not checked (the
+    # proxy resolves it): the batch can only work through the CONNECT tunnel.
+    var c = HttpClient()
+    c.trust_env = False
+    c._ca_bundle = test_ca()
+    c._ca_loaded = True
+    c.proxy_url = PROXY
+    c.max_connections_per_host = 4
+    var reqs = List[Request]()
+    reqs.append(plain_req(base, "/final"))
+    for i in range(7):
+        reqs.append(range_req(base, i * 100, 100, "?ms=50"))
+    var rs = c.request_many(reqs)
+    assert_str(rs[0].body, "final", "first")
+    for i in range(7):
+        check_range(rs[1 + i], i * 100, 100, "through the proxy " + String(i))
+    assert_true(c.connections_opened >= 2, "several tunnels: " + String(c.connections_opened))
+
+
+def check_server_limits_connections(base: String) raises:
+    # The server takes 3 connections at once and closes the rest on arrival.
+    reset_stats(PLAIN)  # the counters are shared by all four ports; this one has room for the stats request
+    var c = client(8)
+    var reqs = List[Request]()
+    for i in range(12):
+        reqs.append(range_req(base, i * 100, 100, "?ms=60"))
+    var rs = c.request_many(reqs)
+    for i in range(12):
+        check_range(rs[i], i * 100, 100, "limited server " + String(i))
+    assert_true(max_inflight(PLAIN) <= 3, "the server never had more than 3 open: " + String(max_inflight(PLAIN)))
+
+
+def check_stale_pool(base: String) raises:
+    # The server closes every pooled connection while they sit idle: the next
+    # batch finds them all dead and must still answer every request once.
+    var c = client(6)
+    var reqs = List[Request]()
+    for i in range(12):
+        reqs.append(range_req(base, i * 100, 100, "?ms=50"))
+    _ = c.request_many(reqs)
+    reset_stats(base)
+    var other = client(1)
+    assert_str(other.get(base + "/dropidle").body, "dropped", "dropidle")
+    var rs = c.request_many(reqs)
+    for i in range(12):
+        check_range(rs[i], i * 100, 100, "after the drop " + String(i))
+    assert_eq(requests_served(base), 13, "the dropped connections answered nothing: one dropidle and 12 requests")
+    assert_true(max_inflight(base) >= 3, "the requests of the dead connections ran on new ones side by side: " + String(max_inflight(base)))
+
+
 def check_batch_limit(base: String) raises:
     var c = client(4)
     c.max_batch_bytes = 600 * 1024
@@ -588,6 +664,38 @@ def test_private_addresses_plain() raises:
     check_private_addresses_are_refused(PLAIN)
 
 
+def test_idle_list_tls() raises:
+    check_idle_list(TLS)
+
+
+def test_idle_list_plain() raises:
+    check_idle_list(PLAIN)
+
+
+def test_proxy_tls() raises:
+    check_through_a_proxy(TLS)
+
+
+def test_proxy_plain() raises:
+    check_through_a_proxy(PLAIN)
+
+
+def test_limited_server_tls() raises:
+    check_server_limits_connections(CAPPED_TLS)
+
+
+def test_limited_server_plain() raises:
+    check_server_limits_connections(CAPPED_PLAIN)
+
+
+def test_stale_pool_tls() raises:
+    check_stale_pool(TLS)
+
+
+def test_stale_pool_plain() raises:
+    check_stale_pool(PLAIN)
+
+
 def test_deadline_tls() raises:
     check_deadline(TLS)
 
@@ -666,6 +774,14 @@ def main() raises:
     run_test[test_extra_bytes_plain]("HTTP: bytes after a response are not the next response", passed, failed)
     run_test[test_private_addresses_tls]("HTTPS: loopback is refused by default", passed, failed)
     run_test[test_private_addresses_plain]("HTTP: loopback is refused by default", passed, failed)
+    run_test[test_idle_list_tls]("HTTPS: 8 connections: slots plus idle list are reused, then expire", passed, failed)
+    run_test[test_idle_list_plain]("HTTP: 8 connections: slots plus idle list are reused, then expire", passed, failed)
+    run_test[test_proxy_tls]("HTTPS: a batch through a CONNECT proxy", passed, failed)
+    run_test[test_proxy_plain]("HTTP: a batch through a CONNECT proxy", passed, failed)
+    run_test[test_limited_server_tls]("HTTPS: a server that takes only 3 connections", passed, failed)
+    run_test[test_limited_server_plain]("HTTP: a server that takes only 3 connections", passed, failed)
+    run_test[test_stale_pool_tls]("HTTPS: every pooled connection closed by the server", passed, failed)
+    run_test[test_stale_pool_plain]("HTTP: every pooled connection closed by the server", passed, failed)
     run_test[test_deadline_tls]("HTTPS: total deadline raises TimeoutError", passed, failed)
     run_test[test_deadline_plain]("HTTP: total deadline raises TimeoutError", passed, failed)
     run_test[test_setting_is_validated]("max_connections_per_host must be >= 1", passed, failed)

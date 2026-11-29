@@ -43,7 +43,7 @@ flatbuffers ──► arrow ──► fhir-arrow, hl7-arrow, 1brc_arrow
 pixi run run               # demo
 pixi run test              # test_resilience (45) + test_framing (51) + test_client (144 HTTP + 4 HTTPS) against test_server.py
 pixi run test-h2-local     # 47 HTTP/2 tests against test_h2_server.py (python `h2` package, ports 18443-18446; 18446 is TLS 1.2 only) and h2_raw_peer.py (port 18447, hand-written frames)
-pixi run test-h1-multi     # 41 request_many tests over several HTTP/1.1 connections against h1_peer.py (ports 18448 TLS, 18449 plain)
+pixi run test-h1-multi     # 49 request_many tests over several HTTP/1.1 connections against h1_peer.py (ports 18448-18451) and test_proxy_server.py
 pixi run test-alpn         # 1: HTTPS server answering no ALPN protocol gets HTTP/1.1 on one connection (test_alpn_fallback.mojo, alpn_test_server.py)
 pixi run test-hpack        # 130
 pixi run test-h2           # 70 (framing)
