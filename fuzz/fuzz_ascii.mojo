@@ -1,7 +1,8 @@
 from std.sys import argv
+from std.os import abort
 from http_client import (
     _frame_from_headers, _parse_response, _decode_chunked,
-    _buf_chunked_complete, _buf_find_crlf_crlf,
+    _buf_chunked_complete, _buf_find_crlf_crlf, _h1_scan,
 )
 from http_client import HttpClient
 from hpack import hpack_decode_block, HpackDynTable
@@ -92,12 +93,54 @@ def http1_round(b: List[UInt8], mut stats: List[Int], sub: String):
             stats[2] += 1
           except:
             stats[3] += 1
+    if sub == "all" or sub == "scan":
+        scan_round(b, stats)
     if sub == "all" or sub == "parse":
       try:
         _ = _parse_response(String(unsafe_from_utf8=b), "http://x/")
         stats[4] += 1
       except:
         stats[5] += 1
+
+def scan_round(b: List[UInt8], mut stats: List[Int]):
+    """request_many's incremental framing (_h1_scan) against the blocking one.
+    It must not crash on any prefix; once a prefix fixes the response length,
+    every longer prefix agrees; and when the whole response is there, the
+    blocking parser finds the same body length."""
+    var first = -1
+    for p in range(len(b) + 1):
+        var prefix = List[UInt8](capacity=p)
+        for i in range(p):
+            prefix.append(b[i])
+        var n0 = len(prefix)
+        var need = -1
+        try:
+            need = _h1_scan(prefix, False, 65536, 1 << 30)
+        except:
+            return  # an error, as _frame_from_headers gives for ambiguous framing
+        if len(prefix) != n0:
+            return  # an interim 1xx response was dropped: lengths are relative to the rest
+        if need >= 0:
+            if first < 0:
+                first = need
+            elif need != first:
+                print("scan_round: the length changed from " + String(first) + " to " + String(need) + " at prefix " + String(p))
+                abort()
+    if first >= 0 and first <= len(b):
+        var he = _buf_find_crlf_crlf(b)
+        var raw = List[UInt8](capacity=first)
+        for i in range(first):
+            raw.append(b[i])
+        try:
+            var parsed = _parse_response(String(unsafe_from_utf8=raw^), "http://x/")
+            var status = parsed.status_code
+            if status != 204 and status != 304 and parsed.body.byte_length() != first - (he + 4):
+                if parsed.headers.get("Transfer-Encoding").byte_length() == 0:
+                    print("scan_round: body of " + String(parsed.body.byte_length()) + " bytes, scan said " + String(first - (he + 4)))
+                    abort()
+            stats[13] += 1
+        except:
+            pass
 
 def cookie_round(b: List[UInt8], mut client: HttpClient, mut stats: List[Int]):
     var sc = String(unsafe_from_utf8=b)
@@ -209,4 +252,4 @@ def main() raises:
             hpack_round(mutate(hp[r.next() % len(hp)], r), stats)
         else:
             h2_round(mutate(h2s[r.next() % len(h2s)], r), stats)
-    print("DONE iters=" + String(iters) + " frame ok/err=" + String(stats[0]) + "/" + String(stats[1]) + " chunk-decode ok/err=" + String(stats[2]) + "/" + String(stats[3]) + " parse_response ok/err=" + String(stats[4]) + "/" + String(stats[5]) + " hpack ok/err=" + String(stats[6]) + "/" + String(stats[7]) + " h2frame ok/err=" + String(stats[8]) + "/" + String(stats[9]) + " cookie=" + String(stats[12]) + " h2read ok/err=" + String(stats[10]) + "/" + String(stats[11]))
+    print("DONE iters=" + String(iters) + " frame ok/err=" + String(stats[0]) + "/" + String(stats[1]) + " chunk-decode ok/err=" + String(stats[2]) + "/" + String(stats[3]) + " parse_response ok/err=" + String(stats[4]) + "/" + String(stats[5]) + " hpack ok/err=" + String(stats[6]) + "/" + String(stats[7]) + " h2frame ok/err=" + String(stats[8]) + "/" + String(stats[9]) + " cookie=" + String(stats[12]) + " h2read ok/err=" + String(stats[10]) + "/" + String(stats[11]) + " scan=" + String(stats[13]))
