@@ -1,7 +1,8 @@
 """HTTP/1.1 peer for test_h1_multi.mojo (request_many over several connections).
 
-Two listeners on 127.0.0.1: 18448 (TLS, ALPN http/1.1 only) and 18449 (plain),
-one thread per connection, keep-alive. Paths:
+Four listeners on 127.0.0.1: 18448 (TLS, ALPN http/1.1 only) and 18449 (plain),
+one thread per connection, keep-alive; 18450 (TLS) and 18451 (plain) do the same but
+close a connection at once when 3 are already open. Paths:
 
   /range              206 with BODY[a..b] for "Range: bytes=a-b" (BODY byte i is body_byte(i))
                       ?ms=N waits N ms first, ?dribble=1 sends the answer in 1-7 byte pieces,
@@ -25,6 +26,7 @@ one thread per connection, keep-alive. Paths:
   /connclose          200 "bye" with Connection: close, then closes
   /cookie             200 with Set-Cookie: sid=abc
   /needcookie         200, body "cookie:<Cookie header>"
+  /dropidle           200 "dropped", after closing every other open connection on this port
   /stats              200, "accepted=<connections>;max_inflight=<most requests served at once>;requests=<requests served>"
   /204extra           204 followed by 5 stray bytes
   /stats?reset=1      also zeroes both counters
@@ -45,6 +47,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CERT = os.path.join(HERE, "certs", "server.pem")
 KEY = os.path.join(HERE, "certs", "server.key")
 PORT_TLS, PORT_PLAIN = 18448, 18449
+PORT_CAPPED_TLS, PORT_CAPPED = 18450, 18451  # like the two above, but at most CAP connections at once
+CAP = 3
 
 
 def body_byte(i):
@@ -57,6 +61,7 @@ BODY = (_PATTERN * ((4 << 20) // 251 + 1))[:4 << 20]
 lock = threading.Lock()
 stats = {"accepted": 0, "inflight": 0, "max_inflight": 0, "requests": 0}
 reset_once_done = set()
+registry = {}  # port -> open connections
 
 
 def read_head(sock, buf):
@@ -93,7 +98,7 @@ def send_pieces(sock, data, dribble):
         time.sleep(0.001)
 
 
-def handle_request(sock, method, target, headers):
+def handle_request(sock, port, method, target, headers):
     """Returns False if the connection must close afterwards."""
     url = urllib.parse.urlparse(target)
     q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
@@ -171,6 +176,15 @@ def handle_request(sock, method, target, headers):
         send(200, [("Set-Cookie", "sid=abc; Path=/")], b"cookie-set")
     elif path == "/needcookie":
         send(200, [], ("cookie:" + headers.get("cookie", "")).encode())
+    elif path == "/dropidle":
+        with lock:
+            others = [c for c in registry[port] if c is not sock]
+        for c in others:
+            try:
+                c.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        send(200, [], b"dropped")
     elif path == "/stats":
         with lock:
             body = ("accepted=%d;max_inflight=%d;requests=%d" % (stats["accepted"], stats["max_inflight"], stats["requests"])).encode()
@@ -184,7 +198,7 @@ def handle_request(sock, method, target, headers):
     return True
 
 
-def serve(sock):
+def serve(sock, port):
     buf = b""
     try:
         while True:
@@ -204,7 +218,7 @@ def serve(sock):
                     stats["inflight"] += 1
                     stats["max_inflight"] = max(stats["max_inflight"], stats["inflight"])
             try:
-                keep = handle_request(sock, method, target, headers)
+                keep = handle_request(sock, port, method, target, headers)
             finally:
                 if counted:
                     with lock:
@@ -214,29 +228,41 @@ def serve(sock):
     except (OSError, ssl.SSLError, ValueError):
         pass
     finally:
+        with lock:
+            registry[port].discard(sock)
         try:
             sock.close()
         except OSError:
             pass
 
 
-def listen(port, ctx):
+def listen(port, ctx, cap=0):
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", port))
     srv.listen(64)
+    registry[port] = set()
     while True:
         raw, _ = srv.accept()
         with lock:
+            if cap and len(registry[port]) >= cap:
+                raw.close()
+                continue
             stats["accepted"] += 1
+            registry[port].add(raw)
 
         def one(raw=raw):
             try:
                 s = ctx.wrap_socket(raw, server_side=True) if ctx else raw
             except (ssl.SSLError, OSError):
+                with lock:
+                    registry[port].discard(raw)
                 raw.close()
                 return
-            serve(s)
+            with lock:
+                registry[port].discard(raw)
+                registry[port].add(s)
+            serve(s, port)
 
         threading.Thread(target=one, daemon=True).start()
 
@@ -250,7 +276,9 @@ def main():
     ctx.set_alpn_protocols(["http/1.1"])
     threading.Thread(target=listen, args=(PORT_TLS, ctx), daemon=True).start()
     threading.Thread(target=listen, args=(PORT_PLAIN, None), daemon=True).start()
-    print("h1 test peer on", PORT_TLS, PORT_PLAIN, flush=True)
+    threading.Thread(target=listen, args=(PORT_CAPPED_TLS, ctx, CAP), daemon=True).start()
+    threading.Thread(target=listen, args=(PORT_CAPPED, None, CAP), daemon=True).start()
+    print("h1 test peer on", PORT_TLS, PORT_PLAIN, PORT_CAPPED_TLS, PORT_CAPPED, flush=True)
     try:
         while True:
             time.sleep(3600)
