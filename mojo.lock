@@ -3,17 +3,17 @@
   "packages": [
     {
       "name": "tls",
-      "version": "1.12.0",
-      "source_url": "https://github.com/Mosaad-M/tls/archive/refs/tags/v1.12.0.tar.gz",
-      "sha256": "5c60626ec7f58ae05260098efa080c59a339775232e6a8ea480114d9f177ad9d",
-      "install_path": "/Users/myronmosaad/.mojo/packages/tls/1.12.0"
+      "version": "1.13.0",
+      "source_url": "https://github.com/Mosaad-M/tls/archive/refs/tags/v1.13.0.tar.gz",
+      "sha256": "feeee506a15fc468be316f309bf2b839e857f03f69bd814d52d471ed78ee66b6",
+      "install_path": "/Users/myronmosaad/.mojo/packages/tls/1.13.0"
     },
     {
       "name": "tcp",
-      "version": "2.2.0",
-      "source_url": "https://github.com/Mosaad-M/tcp/archive/refs/tags/v2.2.0.tar.gz",
-      "sha256": "a0b4c6254b1b305bedf572abff184fc5bda8e0dee25681f5f7e4c95719d1adac",
-      "install_path": "/Users/myronmosaad/.mojo/packages/tcp/2.2.0"
+      "version": "2.2.2",
+      "source_url": "https://github.com/Mosaad-M/tcp/archive/refs/tags/v2.2.2.tar.gz",
+      "sha256": "21fbb0d100fde75b814eda47360b18b5bb68ce5ae4c4ad69f34eac883c10522d",
+      "install_path": "/Users/myronmosaad/.mojo/packages/tcp/2.2.2"
     },
     {
       "name": "url",

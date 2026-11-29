@@ -17,7 +17,7 @@
 #
 # ============================================================================
 
-from tcp import TcpSocket, set_socket_timeout_ms
+from tcp import TcpSocket, set_socket_timeout_ms, poll_fds, POLLIN
 from tls.socket import TlsSocket, load_system_ca_bundle
 from h2_conn import (
     Http2Conn, H2Request, H2Response, h2_preface_and_settings_exchange,
@@ -541,6 +541,8 @@ struct HttpClient(Movable):
     var max_response_bytes: Int         # largest response body accepted (HTTP/1.1 and HTTP/2)
     var max_header_bytes: Int           # largest response header block accepted
     var max_batch_bytes: Int            # most body bytes held at once by one get_many batch
+    var max_connections_per_host: Int   # request_many: HTTP/1.1 connections to one host (1 = one request at a time)
+    var _h1_idle: List[_H1Conn]         # idle connections of finished request_many batches beyond the four pool slots
     var connections_opened: Int         # TCP connections this client has opened (pool reuse = fewer)
     var default_content_type: String    # Content-Type for a body sent without one ("" = send none)
     var decompress: Bool                # send Accept-Encoding and decode bodies (default True)
@@ -622,6 +624,8 @@ struct HttpClient(Movable):
         self.max_response_bytes = MAX_RESPONSE_BYTES
         self.max_header_bytes = MAX_HEADER_BYTES
         self.max_batch_bytes = MAX_BATCH_BYTES
+        self.max_connections_per_host = 1
+        self._h1_idle = List[_H1Conn]()
         self.connections_opened = 0
         self.default_content_type = String("application/json")
         self.decompress = True
@@ -689,6 +693,8 @@ struct HttpClient(Movable):
         self.max_response_bytes = move.max_response_bytes
         self.max_header_bytes = move.max_header_bytes
         self.max_batch_bytes = move.max_batch_bytes
+        self.max_connections_per_host = move.max_connections_per_host
+        self._h1_idle = move._h1_idle^
         self.connections_opened = move.connections_opened
         self.default_content_type = move.default_content_type^
         self.decompress = move.decompress
@@ -829,13 +835,13 @@ struct HttpClient(Movable):
         var n = len(reqs)
         var results = List[HttpResponse]()
         var have = List[Bool]()
-        var keys = List[String]()  # "host:port" for batchable requests, "" for the rest
+        var keys = List[String]()  # "scheme://host:port" for batchable requests, "" for the rest
         for i in range(n):
             results.append(HttpResponse())
             have.append(False)
             var u = parse_url(reqs[i].url)
-            if u.scheme == "https" and _is_safe_method(reqs[i].method):
-                keys.append(u.host + ":" + String(u.port))
+            if _is_safe_method(reqs[i].method) and (u.scheme == "https" or self.max_connections_per_host > 1):
+                keys.append(u.scheme + "://" + u.host + ":" + String(u.port))
             else:
                 keys.append(String(""))
 
@@ -852,9 +858,14 @@ struct HttpClient(Movable):
                     group.append(j)
             if len(group) == 0:
                 continue
-            var slot = self._h2_find_slot(keys[i])
+            var slot = -1
+            if keys[i].startswith("https://"):
+                var u = parse_url(reqs[i].url)
+                slot = self._h2_find_slot(u.host + ":" + String(u.port))
             if slot >= 0:
                 self._request_batch(slot, reqs, group, results)
+            elif self.max_connections_per_host > 1 and len(group) >= 2:
+                self._h1_batch(reqs, group, results)
             else:
                 for k in range(len(group)):
                     results[group[k]] = self._send_one(reqs[group[k]])
@@ -908,6 +919,380 @@ struct HttpClient(Movable):
                     results[g] = r^
             if again:
                 results[g] = self._send_one(reqs[g])
+
+    # -------------------------------------------------------------------------
+    # request_many over several HTTP/1.1 connections (max_connections_per_host > 1)
+    # -------------------------------------------------------------------------
+
+    def _h1_take_pooled(
+        mut self, key: String, is_tls: Bool, limit: Int, mut conns: List[_H1Conn]
+    ):
+        """Move live pooled connections to `key` into `conns` (at most `limit`)."""
+        var now = _unix_time_secs()
+        for i in range(4):
+            if len(conns) >= limit:
+                break
+            if is_tls:
+                if self._tls_keys[i] != key or self._tls_times[i] == Int64(0):
+                    continue
+                if Int(now - self._tls_times[i]) > self.pool_idle_timeout_secs:
+                    self._tls_close_slot(i)
+                    continue
+                var c = _H1Conn(True)
+                if i == 0:
+                    swap(c.tls, self._tls_sock0)
+                elif i == 1:
+                    swap(c.tls, self._tls_sock1)
+                elif i == 2:
+                    swap(c.tls, self._tls_sock2)
+                else:
+                    swap(c.tls, self._tls_sock3)
+                self._tls_times[i] = Int64(0)
+                self._tls_keys[i] = String("")
+                c.reused = True
+                conns.append(c^)
+            else:
+                if self._http_keys[i] != key or self._http_times[i] == Int64(0):
+                    continue
+                if Int(now - self._http_times[i]) > self.pool_idle_timeout_secs:
+                    self._http_close_slot(i)
+                    continue
+                var c = _H1Conn(False)
+                if i == 0:
+                    swap(c.tcp, self._http_sock0)
+                elif i == 1:
+                    swap(c.tcp, self._http_sock1)
+                elif i == 2:
+                    swap(c.tcp, self._http_sock2)
+                else:
+                    swap(c.tcp, self._http_sock3)
+                self._http_times[i] = Int64(0)
+                self._http_keys[i] = String("")
+                try:
+                    if c.tcp.peer_closed():
+                        c.close()
+                        continue
+                    c.tcp.set_nonblocking(True)
+                except:
+                    c.close()
+                    continue
+                c.reused = True
+                conns.append(c^)
+        # Then the idle connections kept beyond the four slots; expired ones are closed.
+        var j = 0
+        while j < len(self._h1_idle):
+            if Int(now - self._h1_idle[j].idle_since) > self.pool_idle_timeout_secs:
+                var old = self._h1_idle.pop(j)
+                old.close()
+            elif len(conns) < limit and self._h1_idle[j].key == key and self._h1_idle[j].is_tls == is_tls:
+                var c = self._h1_idle.pop(j)
+                c.reused = True
+                conns.append(c^)
+            else:
+                j += 1
+
+    def _h1_open(mut self, url: Url, is_tls: Bool) raises -> _H1Conn:
+        """A new connection for a batch (HTTP/1.1 only: the host already answered
+        that way). Plain connections read without blocking."""
+        var c = _H1Conn(is_tls)
+        if is_tls:
+            if not self._ca_loaded:
+                self._ca_bundle = load_system_ca_bundle()
+                self._ca_loaded = True
+            var alpn = List[String]()
+            alpn.append("http/1.1")
+            var tcp_sock = self._tcp_connect(url.host, url.port, "https")
+            var t = TlsSocket(tcp_sock.detach())
+            t.connect(url.host, self._ca_bundle, alpn_protocols=alpn)
+            c.tls = t^
+        else:
+            c.tcp = self._tcp_connect(url.host, url.port)
+            c.tcp.set_nonblocking(True)
+        return c^
+
+    def _h1_send(mut self, mut c: _H1Conn, req: Request, url: Url) raises -> Bool:
+        """Send `req` on `c`; False when the connection refuses it."""
+        var wire = self._build_request_bytes(req.method, url, Span(req.body), req.headers)
+        try:
+            if c.is_tls:
+                _ = c.tls.send(wire)
+            else:
+                c.tcp.set_nonblocking(False)
+                _ = c.tcp.send_bytes(wire)
+                c.tcp.set_nonblocking(True)
+        except:
+            return False
+        return True
+
+    def _h1_read(mut self, mut c: _H1Conn, limit: Int) raises -> Int:
+        """Append what has arrived on `c` (about `limit` bytes at most, so one
+        fast connection cannot starve the others) to its buffer. Raises when
+        the connection closed or failed."""
+        var got = 0
+        while got < limit:
+            var chunk = List[UInt8]()
+            try:
+                if c.is_tls:
+                    chunk = c.tls.try_recv(262144)
+                else:
+                    chunk = c.tcp.recv_bytes(262144)
+                    if len(chunk) == 0:
+                        raise _err_connection("connection closed before the response was complete")
+            except e:
+                if not c.is_tls and _str_contains(String(e), "recv timed out"):
+                    break  # a non-blocking socket with nothing to read
+                if got > 0:
+                    break  # the response may be complete; the next pass meets the close again
+                raise e^
+            if len(chunk) == 0:
+                break
+            _list_append(c.buf, chunk)
+            got += len(chunk)
+        return got
+
+    def _h1_fail(
+        mut self,
+        mut c: _H1Conn,
+        replay: Bool,
+        mut again: List[Bool],
+        mut queue: List[Int],
+        mut ndone: Int,
+        mut held: Int,
+    ):
+        """The connection failed with a request in flight. A pooled connection
+        that gave no byte may just be stale: the request is queued for another
+        connection. Anything else is sent again alone through request()."""
+        var k = c.req
+        held -= len(c.buf)
+        var stale = replay and c.reused and len(c.buf) == 0
+        c.close()
+        c.req = -1
+        c.buf = List[UInt8]()
+        if k < 0:
+            return
+        if stale:
+            queue.append(k)
+        else:
+            again[k] = True
+            ndone += 1
+
+    def _h1_batch(
+        mut self,
+        reqs: List[Request],
+        group: List[Int],
+        mut results: List[HttpResponse],
+    ) raises:
+        """Run reqs[group[k]] (safe methods, one host) over up to
+        max_connections_per_host HTTP/1.1 connections from this thread: each
+        connection carries one request at a time, and all of them are read as
+        bytes arrive. A request that cannot be finished here (chunked or
+        close-delimited body, redirect, a status that would be retried, a failed
+        connection, a stalled one, a response that would pass max_batch_bytes)
+        is sent again alone through request(); size limits and the total
+        deadline raise."""
+        var n = len(group)
+        var urls = List[Url]()
+        for k in range(n):
+            var u = parse_url(reqs[group[k]].url)
+            _validate_path(u.request_path())
+            urls.append(u^)
+        var is_tls = urls[0].scheme == "https"
+        var key = urls[0].host + ":" + String(urls[0].port)
+        var again = List[Bool]()
+        var queue = List[Int]()  # requests still to send (a request may be queued twice)
+        for k in range(n):
+            again.append(False)
+            queue.append(k)
+        var head = 0
+        var ndone = 0
+        var held = 0  # response bytes held: finished bodies and partial reads
+        var max_conns = min(self.max_connections_per_host, n)
+        var conns = List[_H1Conn]()
+        self._h1_take_pooled(key, is_tls, max_conns, conns)
+        var stall_ns = self._timeout_ms * 1_000_000
+        try:
+            while ndone < n:
+                if self._deadline_ns != 0:
+                    _ = _ms_left(self._deadline_ns)
+
+                # Give idle connections work, then open more while work is left.
+                var live = 0
+                for ci in range(len(conns)):
+                    if conns[ci].dead:
+                        continue
+                    if conns[ci].req < 0 and head < len(queue):
+                        var k = queue[head]
+                        head += 1
+                        conns[ci].req = k
+                        conns[ci].buf = List[UInt8]()
+                        conns[ci].need = -1
+                        conns[ci].skip_body = reqs[group[k]].method == "HEAD"
+                        conns[ci].progress_ns = Int(perf_counter_ns())
+                        if not self._h1_send(conns[ci], reqs[group[k]], urls[k]):
+                            self._h1_fail(conns[ci], True, again, queue, ndone, held)
+                            continue
+                    live += 1
+                while head < len(queue) and live < max_conns:
+                    var k = queue[head]
+                    var c = _H1Conn(is_tls)
+                    try:
+                        c = self._h1_open(urls[k], is_tls)
+                    except e:
+                        if live == 0:
+                            raise e^
+                        max_conns = live  # the server will not take more: carry on with these
+                        break
+                    head += 1
+                    c.req = k
+                    c.skip_body = reqs[group[k]].method == "HEAD"
+                    c.progress_ns = Int(perf_counter_ns())
+                    var sent = False
+                    try:
+                        sent = self._h1_send(c, reqs[group[k]], urls[k])
+                    except e:
+                        c.close()
+                        raise e^
+                    if sent:
+                        live += 1
+                    else:
+                        self._h1_fail(c, True, again, queue, ndone, held)
+                    conns.append(c^)
+                if ndone >= n:
+                    break
+
+                # Which connections have something to read.
+                var ready = List[Int]()
+                var fds = List[Int32]()
+                var events = List[Int16]()
+                var idx = List[Int]()
+                for ci in range(len(conns)):
+                    if conns[ci].dead or conns[ci].req < 0:
+                        continue
+                    if conns[ci].is_tls and conns[ci].tls.pending():
+                        ready.append(ci)
+                    else:
+                        fds.append(conns[ci].fd())
+                        events.append(POLLIN)
+                        idx.append(ci)
+                if len(idx) > 0:
+                    var wait_ms = 100
+                    if len(ready) > 0:
+                        wait_ms = 0
+                    elif self._deadline_ns != 0:
+                        wait_ms = min(wait_ms, _ms_left(self._deadline_ns))
+                    var revents = poll_fds(fds, events, wait_ms)
+                    for j in range(len(idx)):
+                        if revents[j] != 0:
+                            ready.append(idx[j])
+
+                var now = Int(perf_counter_ns())
+                for ri in range(len(ready)):
+                    var ci = ready[ri]
+                    var k = conns[ci].req
+                    var got = 0
+                    try:
+                        got = self._h1_read(conns[ci], 1048576)
+                    except:
+                        self._h1_fail(conns[ci], True, again, queue, ndone, held)
+                        continue
+                    if got > 0:
+                        conns[ci].progress_ns = now
+                        held += got
+                        if held > self.max_batch_bytes:
+                            # this response would push the batch past its limit: fetch it alone
+                            self._h1_fail(conns[ci], False, again, queue, ndone, held)
+                            continue
+                    if conns[ci].need < 0:
+                        conns[ci].need = _h1_scan(
+                            conns[ci].buf, conns[ci].skip_body,
+                            self.max_header_bytes, self.max_response_bytes,
+                        )
+                        if conns[ci].need == -2:
+                            self._h1_fail(conns[ci], False, again, queue, ndone, held)
+                            continue
+                    if conns[ci].need < 0 or len(conns[ci].buf) < conns[ci].need:
+                        continue
+
+                    # A whole response: finish it like request() does.
+                    var raw = List[UInt8]()
+                    swap(raw, conns[ci].buf)
+                    held -= len(raw)
+                    var extra = len(raw) > conns[ci].need
+                    if extra:
+                        raw.resize(unsafe_uninit_length=conns[ci].need)  # bytes past the response are not its body
+                    var reusable = False
+                    var resp = self._finish_response(raw^, urls[k], reqs[group[k]].url, reusable)
+                    var close_it = extra or not reusable or _eq_ignore_case(resp.headers.get("Connection"), "close")
+                    conns[ci].req = -1
+                    conns[ci].need = -1
+                    conns[ci].reused = False
+                    ndone += 1
+                    if close_it:
+                        conns[ci].close()
+                    if resp.status_code in (301, 302, 303, 307, 308) or (
+                        self.max_retries > 0 and _is_retryable_status(resp.status_code)
+                    ):
+                        again[k] = True
+                    else:
+                        held += resp.body.byte_length()
+                        results[group[k]] = resp^
+
+                # A connection that has been silent for the socket timeout is given up.
+                now = Int(perf_counter_ns())
+                for ci in range(len(conns)):
+                    if conns[ci].dead or conns[ci].req < 0:
+                        continue
+                    if stall_ns > 0 and now - conns[ci].progress_ns > stall_ns:
+                        self._h1_fail(conns[ci], False, again, queue, ndone, held)
+        except e:
+            for ci in range(len(conns)):
+                conns[ci].close()
+            raise e^
+
+        # Idle connections go back to the pool: four into its slots (where request()
+        # finds them), the rest to the idle list, up to max_connections_per_host.
+        var slots_used = 0
+        var kept = 0
+        for ci in range(len(conns)):
+            if conns[ci].dead:
+                continue
+            if self._timeout_ms > 0:
+                # a connect capped to the deadline left a short timeout on the socket
+                try:
+                    if is_tls:
+                        conns[ci].tls.set_timeout_ms(self._timeout_ms)
+                    else:
+                        set_socket_timeout_ms(conns[ci].tcp.fd, self._timeout_ms)
+                except:
+                    pass
+            if slots_used < 4:
+                slots_used += 1
+                if is_tls:
+                    var t = TlsSocket(0)
+                    swap(t, conns[ci].tls)
+                    _ = self._tls_put(key, t^)
+                else:
+                    var t = TcpSocket()
+                    swap(t, conns[ci].tcp)
+                    try:
+                        t.set_nonblocking(False)
+                        _ = self._http_put(key, t^)
+                    except:
+                        pass
+                conns[ci].dead = True
+            elif kept + 4 < self.max_connections_per_host and len(self._h1_idle) < 64:
+                kept += 1
+                conns[ci].key = key
+                conns[ci].idle_since = _unix_time_secs()
+                conns[ci].req = -1
+                var parked = _H1Conn(is_tls)
+                swap(parked, conns[ci])
+                self._h1_idle.append(parked^)
+            else:
+                conns[ci].close()
+        for k in range(n):
+            if again[k]:
+                results[group[k]] = self._send_one(reqs[group[k]])
 
     def _h2_find_slot(mut self, key: String) -> Int:
         """H2 pool slot holding a live connection for host:port `key`, or -1."""
@@ -1421,6 +1806,8 @@ struct HttpClient(Movable):
                 raise _err_validation("max_retries and retry_backoff_ms must be >= 0")
             if self.max_response_bytes <= 0 or self.max_header_bytes <= 0 or self.max_batch_bytes <= 0:
                 raise _err_validation("max_response_bytes, max_header_bytes and max_batch_bytes must be > 0")
+            if self.max_connections_per_host < 1:
+                raise _err_validation("max_connections_per_host must be >= 1")
             var total_ms = min(self.total_timeout_ms, 1_000_000_000_000)
             if total_ms == 0:
                 total_ms = min(self.total_timeout_secs, 1_000_000_000) * 1000
@@ -1514,26 +1901,16 @@ struct HttpClient(Movable):
             sleep(Float64(delay) / 1000.0)
             attempt += 1
 
-    def _do_request_once(
+    def _build_request_bytes(
         mut self,
         method: String,
-        url_str: String,
+        url: Url,
         body: Span[Byte, _],
         extra_headers: HttpHeaders,
-    ) raises -> HttpResponse:
-        """One attempt of a request (no retries)."""
-
-        # Step 0: Validate inputs to prevent injection attacks
-        _validate_method(method)
-        for i in range(len(extra_headers)):
-            _validate_header_key(extra_headers._keys[i])
-            _validate_header_value(extra_headers._values[i])
-
-        # Step 1: Parse URL
-        var url = parse_url(url_str)
-        _validate_path(url.request_path())
-
-        # Step 2: Build HTTP request into a byte buffer (linear, not quadratic)
+    ) raises -> List[UInt8]:
+        """The HTTP/1.1 request for `method` and `url`: request line, default
+        and caller headers, jar cookies and body, ready to send."""
+        # Build the request into a byte buffer (linear, not quadratic)
         var req_buf = List[UInt8](capacity=512)
         _append_str(req_buf, method)
         _append_str(req_buf, " ")
@@ -1592,6 +1969,64 @@ struct HttpClient(Movable):
         # Append body if present
         if len(body) > 0:
             req_buf.extend(body)
+        return req_buf^
+
+    def _finish_response(
+        mut self,
+        var raw_bytes: List[UInt8],
+        url: Url,
+        url_str: String,
+        mut reusable: Bool,
+    ) raises -> HttpResponse:
+        """Turn one complete raw HTTP/1.1 response into an HttpResponse:
+        parse, decompress, store cookies. `reusable` tells whether the
+        connection can go back to the pool (framing was unambiguous)."""
+        if len(raw_bytes) == 0:
+            raise _err_connection("empty response from server")
+
+        # Convert to string and parse
+        # Decide reuse before the String is built so the raw buffer is not kept alive
+        reusable = _connection_reusable(raw_bytes)
+        var raw_response = String(unsafe_from_utf8=raw_bytes)
+        var parsed = _parse_response(raw_response, url_str, self.max_response_bytes)
+
+        # Decompress body if Content-Encoding is set.
+        # Phase 14: use _ptr variants — decompress directly from the body's
+        # internal byte buffer without an intermediate List[UInt8] copy.
+        var ce = parsed.headers.get("Content-Encoding")
+        if self.decompress and ce.byte_length() > 0:
+            var body_bytes = parsed.body.as_bytes()
+            var decoded = self._decode_body(ce, Int(body_bytes.unsafe_ptr()), len(body_bytes))
+            if decoded:
+                parsed.body = String(unsafe_from_utf8=decoded.take())
+
+        # Store Set-Cookie headers in the cookie jar
+        var set_cookie = parsed.headers.get("Set-Cookie")
+        if set_cookie.byte_length() > 0:
+            self._jar_store(url.host, url.request_path(), url.scheme == "https", set_cookie)
+        return parsed^
+
+    def _do_request_once(
+        mut self,
+        method: String,
+        url_str: String,
+        body: Span[Byte, _],
+        extra_headers: HttpHeaders,
+    ) raises -> HttpResponse:
+        """One attempt of a request (no retries)."""
+
+        # Step 0: Validate inputs to prevent injection attacks
+        _validate_method(method)
+        for i in range(len(extra_headers)):
+            _validate_header_key(extra_headers._keys[i])
+            _validate_header_value(extra_headers._values[i])
+
+        # Step 1: Parse URL
+        var url = parse_url(url_str)
+        _validate_path(url.request_path())
+
+        # Step 2: Build HTTP request into a byte buffer (linear, not quadratic)
+        var req_buf = self._build_request_bytes(method, url, body, extra_headers)
 
         # Step 3: Send request and receive response (TLS or plain TCP)
         var raw_bytes = List[UInt8]()
@@ -1689,20 +2124,7 @@ struct HttpClient(Movable):
                     # connection we have. A preface probe cost a second handshake.
                     _ = new_tls.send(req_buf)
                     raw_bytes = _recv_tls_keepalive(new_tls, skip_body, self._limits())
-                    var evict = self._tls_evict_slot()
-                    if self._tls_times[evict] > Int64(0):
-                        self._tls_close_slot(evict)
-                    self._tls_keys[evict]  = conn_key
-                    self._tls_times[evict] = _unix_time_secs()
-                    if evict == 0:
-                        self._tls_sock0 = new_tls^
-                    elif evict == 1:
-                        self._tls_sock1 = new_tls^
-                    elif evict == 2:
-                        self._tls_sock2 = new_tls^
-                    else:
-                        self._tls_sock3 = new_tls^
-                    tls_hit = evict
+                    tls_hit = self._tls_put(conn_key, new_tls^)
         else:
             # Plain HTTP
             # Phase 1: try to reuse a cached HTTP slot (skip idle-expired slots)
@@ -1732,45 +2154,10 @@ struct HttpClient(Movable):
                 var request = String(unsafe_from_utf8=req_buf)
                 _ = new_sock.send(request)
                 raw_bytes = _recv_http_keepalive(new_sock, skip_body, self._limits())
-                var evict = self._http_evict_slot()
-                if self._http_times[evict] > Int64(0):
-                    self._http_close_slot(evict)
-                # Store new socket into evicted slot
-                self._http_keys[evict] = conn_key
-                self._http_times[evict] = _unix_time_secs()
-                if evict == 0:
-                    self._http_sock0 = new_sock^
-                elif evict == 1:
-                    self._http_sock1 = new_sock^
-                elif evict == 2:
-                    self._http_sock2 = new_sock^
-                else:
-                    self._http_sock3 = new_sock^
-                http_hit = evict
+                http_hit = self._http_put(conn_key, new_sock^)
 
-        if len(raw_bytes) == 0:
-            raise _err_connection("empty response from server")
-
-        # Convert to string and parse
-        # Decide reuse before the String is built so the raw buffer is not kept alive
-        var reusable = _connection_reusable(raw_bytes)
-        var raw_response = String(unsafe_from_utf8=raw_bytes)
-        var parsed = _parse_response(raw_response, url_str, self.max_response_bytes)
-
-        # Decompress body if Content-Encoding is set.
-        # Phase 14: use _ptr variants — decompress directly from the body's
-        # internal byte buffer without an intermediate List[UInt8] copy.
-        var ce = parsed.headers.get("Content-Encoding")
-        if self.decompress and ce.byte_length() > 0:
-            var body_bytes = parsed.body.as_bytes()
-            var decoded = self._decode_body(ce, Int(body_bytes.unsafe_ptr()), len(body_bytes))
-            if decoded:
-                parsed.body = String(unsafe_from_utf8=decoded.take())
-
-        # Store Set-Cookie headers in the cookie jar
-        var set_cookie = parsed.headers.get("Set-Cookie")
-        if set_cookie.byte_length() > 0:
-            self._jar_store(url.host, url.request_path(), url.scheme == "https", set_cookie)
+        var reusable = False
+        var parsed = self._finish_response(raw_bytes^, url, url_str, reusable)
 
         # If the server asked to close, or its framing was ambiguous, evict the slot we just used
         var conn_hdr = parsed.headers.get("Connection")
@@ -1838,6 +2225,42 @@ struct HttpClient(Movable):
     # -------------------------------------------------------------------------
     # LRU-4 Pool Helpers — TLS
     # -------------------------------------------------------------------------
+
+    def _tls_put(mut self, key: String, var sock: TlsSocket) -> Int:
+        """Store a live HTTP/1.1 TLS connection in the pool (evicting the
+        least useful slot) and return its slot."""
+        var evict = self._tls_evict_slot()
+        if self._tls_times[evict] > Int64(0):
+            self._tls_close_slot(evict)
+        self._tls_keys[evict] = key
+        self._tls_times[evict] = _unix_time_secs()
+        if evict == 0:
+            self._tls_sock0 = sock^
+        elif evict == 1:
+            self._tls_sock1 = sock^
+        elif evict == 2:
+            self._tls_sock2 = sock^
+        else:
+            self._tls_sock3 = sock^
+        return evict
+
+    def _http_put(mut self, key: String, var sock: TcpSocket) -> Int:
+        """Store a live plain-HTTP connection in the pool (evicting the least
+        useful slot) and return its slot."""
+        var evict = self._http_evict_slot()
+        if self._http_times[evict] > Int64(0):
+            self._http_close_slot(evict)
+        self._http_keys[evict] = key
+        self._http_times[evict] = _unix_time_secs()
+        if evict == 0:
+            self._http_sock0 = sock^
+        elif evict == 1:
+            self._http_sock1 = sock^
+        elif evict == 2:
+            self._http_sock2 = sock^
+        else:
+            self._http_sock3 = sock^
+        return evict
 
     def _tls_evict_slot(self) -> Int:
         """Return index of best TLS pool slot to evict.
@@ -3061,6 +3484,100 @@ def _frame_from_headers(buf: List[UInt8], header_end: Int) raises -> _Framing:
     if have_cl:
         return _Framing(FRAME_LENGTH, cl, False)
     return _Framing(FRAME_UNTIL_CLOSE, 0, False)
+
+
+struct _H1Conn(Movable):
+    """One HTTP/1.1 connection of a request_many batch: the socket, the request
+    it is serving and the response bytes read so far."""
+
+    var tls: TlsSocket
+    var tcp: TcpSocket
+    var is_tls: Bool
+    var req: Int  # position in the batch of the request in flight, -1 when idle
+    var buf: List[UInt8]
+    var need: Int  # total length of the response once its headers are in, else -1
+    var progress_ns: Int  # when bytes last arrived (or the request went out)
+    var reused: Bool  # taken from the pool: a failure before any byte may be a stale connection
+    var dead: Bool
+    var skip_body: Bool
+    var key: String  # host:port, for the idle list
+    var idle_since: Int64
+
+    def __init__(out self, is_tls: Bool):
+        self.tls = TlsSocket(0)
+        self.tcp = TcpSocket()
+        self.is_tls = is_tls
+        self.req = -1
+        self.buf = List[UInt8]()
+        self.need = -1
+        self.progress_ns = 0
+        self.reused = False
+        self.dead = False
+        self.skip_body = False
+        self.key = String("")
+        self.idle_since = Int64(0)
+
+    def __init__(out self, *, deinit move: Self):
+        self.tls = move.tls^
+        self.tcp = move.tcp^
+        self.is_tls = move.is_tls
+        self.req = move.req
+        self.buf = move.buf^
+        self.need = move.need
+        self.progress_ns = move.progress_ns
+        self.reused = move.reused
+        self.dead = move.dead
+        self.skip_body = move.skip_body
+        self.key = move.key^
+        self.idle_since = move.idle_since
+
+    def fd(self) -> Int32:
+        return self.tls.fd() if self.is_tls else self.tcp.fd
+
+    def close(mut self):
+        if self.dead:
+            return
+        self.dead = True
+        try:
+            if self.is_tls:
+                self.tls.close()
+            else:
+                self.tcp.close()
+        except:
+            pass
+
+
+def _h1_scan(mut buf: List[UInt8], skip_body: Bool, max_header: Int, max_body: Int) raises -> Int:
+    """Where the response in `buf` ends, for a batch that reads several
+    connections without blocking. Same rules as _recv_http_response: an interim
+    1xx response is dropped, HEAD, 204 and 304 end at the header block, and
+    _frame_from_headers decides the rest.
+
+    Returns the total length the response will have (compare it with len(buf)),
+    -1 while the header block is incomplete, or -2 when the body is framed by
+    chunked coding or the connection closing, which the batch leaves to
+    request(). Raises on the size limits and on ambiguous framing (ParseError).
+    """
+    while True:
+        var header_end = _buf_find_crlf_crlf(buf)
+        if header_end < 0:
+            if len(buf) > max_header:
+                raise _err_connection("response headers exceed size limit")
+            return -1
+        if header_end + 4 > max_header:
+            raise _err_connection("response headers exceed size limit")
+        var status = _buf_status_code(buf)
+        if status >= 100 and status < 200 and status != 101:
+            buf = _buf_leftover(buf, header_end + 4)
+            continue
+        if skip_body or status == 204 or status == 304:
+            return header_end + 4
+        var fr = _frame_from_headers(buf, header_end)
+        if fr.kind == FRAME_LENGTH:
+            if fr.length > max_body:
+                raise _err_connection("Content-Length exceeds response size limit")
+            return header_end + 4 + fr.length
+        return -2
 
 
 def _connection_reusable(raw: List[UInt8]) -> Bool:
