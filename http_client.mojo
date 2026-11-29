@@ -1987,7 +1987,7 @@ struct HttpClient(Movable):
         # Convert to string and parse
         # Decide reuse before the String is built so the raw buffer is not kept alive
         reusable = _connection_reusable(raw_bytes)
-        var raw_response = String(unsafe_from_utf8=raw_bytes^)
+        var raw_response = String(unsafe_from_utf8=raw_bytes)
         var parsed = _parse_response(raw_response, url_str, self.max_response_bytes)
 
         # Decompress body if Content-Encoding is set.

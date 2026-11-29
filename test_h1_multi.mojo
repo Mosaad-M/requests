@@ -103,7 +103,7 @@ def check_ranges_overlap(base: String) raises:
     var c = client(8)
     var reqs = List[Request]()
     for i in range(16):
-        reqs.append(range_req(base, i * 1000, 1000, "?ms=50"))
+        reqs.append(range_req(base, i * 1000, 1000, "?ms=100"))
     var t0 = now_ms()
     var rs = c.request_many(reqs)
     var ms = now_ms() - t0
@@ -111,7 +111,7 @@ def check_ranges_overlap(base: String) raises:
         check_range(rs[i], i * 1000, 1000, "range " + String(i))
     assert_true(c.connections_opened <= 8, "at most 8 connections, opened " + String(c.connections_opened))
     assert_true(max_inflight(base) >= 4, "the server saw requests overlap: " + String(max_inflight(base)))
-    assert_true(ms < 600, "16 x 50 ms ran in " + String(ms) + " ms (sequential is 800+)")
+    assert_true(ms < 1000, "16 x 100 ms ran in " + String(ms) + " ms (sequential is 1600+)")
 
 
 def check_large_responses(base: String) raises:
