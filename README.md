@@ -178,7 +178,7 @@ one the client cannot decode.
 
 ```bash
 pixi run test            # resilience (46) + framing (51) + client (144 HTTP, 4 HTTPS)
-pixi run test-h2-local   # HTTP/2 against a local server (47); needs the python `h2` package (pixi installs it)
+pixi run test-h2-local   # HTTP/2 against a local server (54); needs the python `h2` package (pixi installs it)
 pixi run test-h1-multi   # request_many over several HTTP/1.1 connections (49), against a local peer
 pixi run test-hpack      # 130
 pixi run test-h2         # 70
