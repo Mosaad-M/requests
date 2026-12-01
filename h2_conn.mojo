@@ -13,7 +13,7 @@ from h2 import (
     Http2Frame,
     H2_DATA, H2_HEADERS, H2_CONTINUATION, H2_SETTINGS,
     H2_PING, H2_GOAWAY, H2_RST_STREAM, H2_WINDOW_UPDATE,
-    H2_FLAG_END_STREAM, H2_FLAG_END_HEADERS, H2_FLAG_ACK, H2_FLAG_PRIORITY,
+    H2_FLAG_END_STREAM, H2_FLAG_END_HEADERS, H2_FLAG_ACK, H2_FLAG_PRIORITY, H2_FLAG_PADDED,
     H2_SETTING_MAX_FRAME_SIZE, H2_SETTING_INITIAL_WINDOW_SIZE, H2_RECV_WINDOW,
     H2_SETTING_HEADER_TABLE_SIZE,
     h2_frame_encode, h2_frame_decode,
@@ -124,7 +124,67 @@ def _read_one_frame(mut conn: Http2Conn) raises -> Http2Frame:
     var payload = List[UInt8]()
     if length > 0:
         payload = conn._tls.recv_exact(length)
-    return Http2Frame(ftype, flags, sid, payload)
+    # The constructor copies its argument (public API); move the payload in instead.
+    var frame = Http2Frame(ftype, flags, sid, List[UInt8]())
+    frame.payload = payload^
+    return frame^
+
+
+def _read_frame_lazy(mut conn: Http2Conn, mut data_len: Int) raises -> Http2Frame:
+    """Like _read_one_frame, but a DATA frame keeps its payload in the TLS
+    buffer instead of copying it into the frame: data_len is its length (0 or
+    more; -1 for every other frame) and the caller must conn._tls.consume() it.
+    Until then conn._tls.buffered() starts with the payload."""
+    conn._tls.ensure(9)
+    var hdr = conn._tls.buffered()
+    var length = (Int(hdr[0]) << 16) | (Int(hdr[1]) << 8) | Int(hdr[2])
+    if length > 16384:
+        raise Error("h2: frame exceeds SETTINGS_MAX_FRAME_SIZE")
+    var ftype = hdr[3]
+    var flags = hdr[4]
+    var sid   = (Int(hdr[5] & 0x7F) << 24) | (Int(hdr[6]) << 16) | (Int(hdr[7]) << 8) | Int(hdr[8])
+    conn._tls.ensure(9 + length)
+    conn._tls.consume(9)
+    if ftype == H2_DATA:
+        data_len = length
+        return Http2Frame(ftype, flags, sid, List[UInt8]())
+    data_len = -1
+    var payload = List[UInt8](capacity=length)
+    payload.extend(conn._tls.buffered()[0:length])
+    conn._tls.consume(length)
+    var frame = Http2Frame(ftype, flags, sid, List[UInt8]())
+    frame.payload = payload^
+    return frame^
+
+
+def _data_bounds(flags: UInt8, n: Int, first: Int) raises -> Tuple[Int, Int]:
+    """[start, end) of the content of a DATA frame of n payload bytes whose
+    first byte is `first` (RFC 9113 §6.1); the same rules as h2_content_bounds."""
+    if (Int(flags) & Int(H2_FLAG_PADDED)) == 0:
+        return (0, n)
+    if n < 1:
+        raise Error("h2: PADDED frame without a Pad Length byte (PROTOCOL_ERROR)")
+    if n - first < 1:
+        raise Error(
+            "h2: padding/priority longer than the frame payload ("
+            + String(n) + " bytes) (PROTOCOL_ERROR)"
+        )
+    return (1, n - first)
+
+
+def _body_size_hint(headers: List[HpackHeader], max_body: Int) -> Int:
+    """Bytes to reserve for a body: its content-length, capped at 4 MiB and max_body
+    (the peer's claim is not trusted with more memory than it has sent)."""
+    for i in range(len(headers)):
+        if headers[i].name == "content-length":
+            var v = headers[i].value.as_bytes()
+            var n = 0
+            for k in range(len(v)):
+                if v[k] < 48 or v[k] > 57 or n > (1 << 40):
+                    return 0
+                n = n * 10 + Int(v[k]) - 48
+            return min(n, min(max_body, H2_RECV_WINDOW))
+    return 0
 
 
 def _apply_settings(mut conn: Http2Conn, payload: List[UInt8]) raises -> Int:
@@ -358,14 +418,14 @@ def _send_frame(mut conn: Http2Conn, frame: Http2Frame) raises:
         off += take
 
 
-def _read_frame_by(mut conn: Http2Conn, deadline_ns: Int) raises -> Http2Frame:
+def _read_frame_by(mut conn: Http2Conn, deadline_ns: Int, mut data_len: Int) raises -> Http2Frame:
     """Read one frame, failing with TimeoutError once deadline_ns passes. The
     socket timeout is rounded to the kernel tick, so a read can time out a hair
     before the deadline instant: a timeout within 100 ms of it counts as the
     deadline."""
     _arm_read(conn, deadline_ns)
     try:
-        return _read_one_frame(conn)
+        return _read_frame_lazy(conn, data_len)
     except e:
         var es = String(e)
         if deadline_ns != 0 and not es.startswith("TimeoutError"):
@@ -496,7 +556,8 @@ def h2_request_many(
             break
 
         # ── Read one frame and route it ───────────────────────────────────
-        var f = _read_frame_by(conn, deadline_ns)
+        var dlen = -1       # DATA payload bytes still in the TLS buffer
+        var f = _read_frame_by(conn, deadline_ns, dlen)
         var sid = f.stream_id
         var idx = -1
         if sid > 0 and (sid & 1) == 1 and sid >= first_id:
@@ -566,7 +627,7 @@ def h2_request_many(
 
         elif f.frame_type == H2_DATA:
             # padding is not data (RFC 9113 §6.1), but counts for flow control
-            var data_len = len(f.payload)
+            var data_len = dlen
             var ends = Int(f.flags) & Int(H2_FLAG_END_STREAM) != 0
             # Credit the peer back in half-window steps, so it never waits for us
             # and we send one small frame per 2 MiB instead of two per 16 KiB.
@@ -581,7 +642,8 @@ def h2_request_many(
                         _send_frame(conn, h2_make_window_update(sid, sunacked[idx]))
                         sunacked[idx] = 0
             if idx >= 0 and not done[idx]:
-                var b = h2_content_bounds(f)
+                var first = Int(conn._tls.buffered()[0]) if data_len > 0 else 0
+                var b = _data_bounds(f.flags, data_len, first)
                 var over_total = max_total > 0 and total + (b[1] - b[0]) > max_total
                 if over_total or len(out[idx].body) + (b[1] - b[0]) > max_body:
                     out[idx].error = (
@@ -596,7 +658,15 @@ def h2_request_many(
                         uploading -= 1
                 else:
                     total += b[1] - b[0]
-                    out[idx].body.extend(Span(f.payload)[b[0]:b[1]])
+                    if len(out[idx].body) == 0 and b[1] > b[0]:
+                        # One allocation instead of doubling (each regrow is a memmove).
+                        # Only once bytes arrive, and never past what the batch may still hold.
+                        var hint = _body_size_hint(out[idx].headers, max_body)
+                        if max_total > 0:
+                            hint = min(hint, max_total - total)
+                        if hint > 0:
+                            out[idx].body.reserve(hint)
+                    out[idx].body.extend(conn._tls.buffered()[b[0]:b[1]])
                     if ends:
                         done[idx] = True
                         ndone += 1
@@ -604,6 +674,7 @@ def h2_request_many(
                         if sent[idx] < len(reqs[idx].body):
                             uploading -= 1
                             _send_frame(conn, h2_make_rst_stream(sid, 0))
+            conn._tls.consume(data_len)   # the one place the payload is released
 
         elif f.frame_type == H2_WINDOW_UPDATE:
             var inc = h2_parse_window_update(f)
@@ -706,4 +777,6 @@ def h2_request(
     var res = h2_request_many(conn, reqs, max_body, max_header, deadline_ns)
     if res[0].error.byte_length() > 0:
         raise Error("h2_request: " + res[0].error)
-    return (res[0].status, res[0].headers.copy(), res[0].body.copy())
+    var rbody = List[UInt8]()
+    swap(rbody, res[0].body)   # the batch result is dropped here: move, do not copy
+    return (res[0].status, res[0].headers.copy(), rbody^)

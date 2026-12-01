@@ -13,6 +13,15 @@ flow-control books, and answers by path:
                    (257 flow-controlled bytes each); obeys both windows, so a client
                    that does not credit padding stalls it
   /overrun?mb=N    200, N MiB of DATA that ignores both windows
+  /pieces?kb=N&piece=P  200, N KB of a position-dependent pattern, each DATA frame
+                   written to the socket in pieces of P bytes (frames cut at every offset)
+  /stray           DATA for a stream the client never opened, then a 200 "after-stray"
+  /badpad          DATA whose Pad Length is longer than the frame (a protocol error)
+  /padonly         a DATA frame that is all padding, then DATA "ok"
+  /fuzz?seed=S&n=N[&bad=1]  N bytes of the position pattern in DATA frames of random size and
+                   padding, with PING and DATA for an unknown stream mixed in, the bytes cut at
+                   random points across frames; bad=1 ends with a Pad Length past its frame
+  /biglen          200 with content-length 999999999 and 5 bytes of body
   /credits         200, "sent=..;inc0=..;s1_sent=..;s1_inc=.." : DATA bytes sent
                    (flow-controlled, padding included) and WINDOW_UPDATE increments
                    received, for the connection and for stream 1
@@ -20,6 +29,7 @@ flow-control books, and answers by path:
 If the peer waits more than 10 s for a window update it drops the connection.
 """
 
+import random
 import socket
 import ssl
 import threading
@@ -100,6 +110,20 @@ class Peer:
         flags = ["END_HEADERS"] + (["END_STREAM"] if end_stream else [])
         self.sock.sendall(HeadersFrame(sid, data=block, flags=flags).serialize())
 
+    def raw(self, ftype, flags, sid, payload):
+        n = len(payload)
+        self.sock.sendall(bytes([n >> 16, (n >> 8) & 255, n & 255, ftype, flags]) + sid.to_bytes(4, "big") + payload)
+
+    def wait_window(self, sid, length):
+        while length > self.conn_win or length > self.stream_win[sid]:
+            self.pump(10)
+
+    def account(self, sid, length):
+        self.conn_win -= length
+        self.stream_win[sid] -= length
+        self.sent += length
+        self.s_sent[sid] = self.s_sent.get(sid, 0) + length
+
     def data(self, sid, content, pad, end, obey):
         length = len(content) + (1 + pad if pad is not None else 0)
         while obey and (length > self.conn_win or length > self.stream_win[sid]):
@@ -113,6 +137,60 @@ class Peer:
         self.stream_win[sid] -= length
         self.sent += length
         self.s_sent[sid] = self.s_sent.get(sid, 0) + length
+
+    def wire(self, ftype, flags, sid, payload):
+        n = len(payload)
+        return bytes([n >> 16, (n >> 8) & 255, n & 255, ftype, flags]) + sid.to_bytes(4, "big") + payload
+
+    def cut_send(self, rng, data):
+        i = 0
+        while i < len(data):
+            n = rng.randint(1, 10) if i < 40 else rng.choice([100, 1000, 16393, 70000])
+            self.sock.sendall(data[i:i + n])
+            i += n
+
+    def fuzz(self, sid, seed, total, bad):
+        rng = random.Random(seed)
+        if total == 0 and not bad:
+            self.headers(sid, end_stream=True)
+            return
+        self.headers(sid)
+        off = 0
+        ended = False
+        while True:
+            group, conn_len, stream_len = b"", 0, 0
+            for _ in range(rng.randint(1, 4)):
+                r = rng.random()
+                if r < 0.1:
+                    group += self.wire(6, 0, 0, bytes(8))
+                elif r < 0.2:
+                    stray = bytes(rng.randint(0, 300))
+                    group += self.wire(0, 0, 99, stray)
+                    conn_len += len(stray)
+                elif off < total:
+                    pad = rng.choice([None, None, 0, 1, 255, rng.randint(0, 255)])
+                    room = FRAME - (1 + pad if pad is not None else 0)
+                    n = min(rng.choice([0, 1, 2, 100, 1000, 16383, 16384, rng.randint(0, 16384)]), room, total - off)
+                    content = bytes((off + i) % 251 for i in range(n))
+                    off += n
+                    last = off == total and not bad and rng.random() < 0.8
+                    ended = ended or last
+                    payload = bytes([pad]) + content + bytes(pad) if pad is not None else content
+                    group += self.wire(0, (1 if last else 0) | (8 if pad is not None else 0), sid, payload)
+                    conn_len += len(payload)
+                    stream_len += len(payload)
+            while conn_len > self.conn_win or stream_len > self.stream_win[sid]:
+                self.pump(10)
+            self.cut_send(rng, group)
+            self.account(sid, stream_len)
+            self.conn_win -= conn_len - stream_len
+            self.sent += conn_len - stream_len
+            if off == total:
+                break
+        if bad:
+            self.raw(0, 0x8 | 0x1, sid, bytes([200]) + b"hello")
+        elif not ended:
+            self.raw(0, 1, sid, b"")
 
     def respond(self, sid, path):
         url = urllib.parse.urlparse(path)
@@ -139,6 +217,37 @@ class Peer:
             self.headers(sid)
             for i in range(n):
                 self.data(sid, bytes([97 + i % 26]), 255, i == n - 1, True)
+        elif url.path == "/pieces":
+            total = int(q.get("kb", "1")) * 1024
+            piece = int(q.get("piece", "1"))
+            self.headers(sid)
+            off = 0
+            while off < total:
+                n = min(FRAME, total - off)
+                content = bytes((off + i) % 251 for i in range(n))
+                self.wait_window(sid, n)
+                wire = DataFrame(sid, data=content, flags=["END_STREAM"] if off + n == total else []).serialize()
+                for k in range(0, len(wire), piece):
+                    self.sock.sendall(wire[k:k + piece])
+                self.account(sid, n)
+                off += n
+        elif url.path == "/stray":
+            self.raw(0, 0, 99, b"stray")
+            self.headers(sid)
+            self.data(sid, b"after-stray", None, True, True)
+        elif url.path == "/badpad":
+            self.headers(sid)
+            self.raw(0, 0x8 | 0x1, sid, bytes([200]) + b"hello")
+        elif url.path == "/padonly":
+            self.headers(sid)
+            self.raw(0, 0x8, sid, bytes([4]) + b"\0\0\0\0")
+            self.data(sid, b"ok", None, True, True)
+        elif url.path == "/fuzz":
+            self.fuzz(sid, int(q["seed"]), int(q["n"]), q.get("bad") == "1")
+        elif url.path == "/biglen":
+            block = self.enc.encode([(":status", "200"), ("content-length", "999999999")])
+            self.sock.sendall(HeadersFrame(sid, data=block, flags=["END_HEADERS"]).serialize())
+            self.data(sid, b"short", None, True, True)
         elif url.path == "/overrun":
             total = int(q.get("mb", "1")) << 20
             self.headers(sid)

@@ -493,6 +493,100 @@ def test_padding_is_not_data_but_is_credited() raises:
     check_credit(text, "padded")
 
 
+def _check_pattern_body(body: List[UInt8], n: Int, label: String) raises:
+    assert_eq(len(body), n, label + ": length")
+    for i in range(n):
+        if body[i] != UInt8(i % 251):
+            raise Error(label + ": byte " + String(i) + " wrong")
+
+
+def test_frames_cut_into_pieces_arrive_intact() raises:
+    # DATA frames are read in place from the TLS buffer: a frame split into
+    # many records, or a record holding the end of one frame and the start of
+    # the next, must not shift a byte.
+    var conn = raw_conn(RAW_PORT)
+    var pieces = List[Int]()
+    var sizes = List[Int]()
+    pieces.append(1)
+    sizes.append(48)
+    pieces.append(7)
+    sizes.append(256)
+    pieces.append(100)
+    sizes.append(1024)
+    pieces.append(4093)
+    sizes.append(2048)
+    pieces.append(16393)
+    sizes.append(20480)
+    for k in range(len(pieces)):
+        var r = raw_get(conn, "/pieces?kb=" + String(sizes[k]) + "&piece=" + String(pieces[k]))
+        _check_pattern_body(r.body, sizes[k] * 1024, "piece=" + String(pieces[k]))
+
+
+def test_data_for_an_unknown_stream_is_skipped_in_place() raises:
+    var conn = raw_conn(RAW_PORT)
+    var r = raw_get(conn, "/stray")
+    assert_str(String(unsafe_from_utf8=r.body.copy()), "after-stray", "body after stray DATA")
+    var r2 = raw_get(conn, "/stray")   # the connection is still aligned on frame boundaries
+    assert_str(String(unsafe_from_utf8=r2.body.copy()), "after-stray", "second body")
+
+
+def test_pad_length_past_the_frame_is_an_error() raises:
+    var conn = raw_conn(RAW_PORT)
+    var message = String("")
+    try:
+        _ = raw_get(conn, "/badpad")
+    except e:
+        message = String(e)
+    assert_true("padding" in message, "padding error expected, got '" + message + "'")
+
+
+def test_frame_of_only_padding_adds_no_content() raises:
+    var conn = raw_conn(RAW_PORT)
+    var r = raw_get(conn, "/padonly")
+    assert_str(String(unsafe_from_utf8=r.body.copy()), "ok", "padding-only frame")
+
+
+def test_oversized_content_length_is_not_trusted() raises:
+    var conn = raw_conn(RAW_PORT)
+    var reqs = List[H2Request]()
+    reqs.append(req("/biglen", RAW_PORT))
+    var rs = h2_request_many(conn, reqs)
+    assert_eq(rs[0].status, 200, "status")
+    assert_str(String(unsafe_from_utf8=rs[0].body.copy()), "short", "body")
+    # the peer claimed 999999999 bytes; the reserve is capped at the 4 MiB window
+    assert_true(rs[0].body.capacity() <= RECV_WINDOW, "reserved " + String(rs[0].body.capacity()) + " bytes for a 5 byte body")
+    var conn2 = raw_conn(RAW_PORT)
+    var reqs2 = List[H2Request]()
+    reqs2.append(req("/biglen", RAW_PORT))
+    var rs2 = h2_request_many(conn2, reqs2, 1000)   # max_body bounds the reserve too
+    assert_true(rs2[0].body.capacity() <= 4096, "reserved " + String(rs2[0].body.capacity()) + " bytes under max_body 1000")
+
+
+def test_random_frame_layouts_arrive_intact() raises:
+    # /fuzz cuts random DATA frames (empty, padded, 16384 bytes, with PING and
+    # DATA for an unknown stream between them) at random points. One connection
+    # carries them all, so a single misread would shift every later response.
+    var conn = raw_conn(RAW_PORT)
+    for seed in range(300):
+        var n = (seed * 7919 + 13) % 120001
+        if seed % 25 == 0:
+            n = 16384 * (seed // 25)
+        var r = raw_get(conn, "/fuzz?seed=" + String(seed) + "&n=" + String(n))
+        _check_pattern_body(r.body, n, "seed " + String(seed))
+
+
+def test_random_frame_layouts_ending_in_bad_padding_fail() raises:
+    for seed in range(40):
+        var conn = raw_conn(RAW_PORT)
+        var n = (seed * 3571) % 60001
+        var message = String("")
+        try:
+            _ = raw_get(conn, "/fuzz?seed=" + String(seed) + "&n=" + String(n) + "&bad=1")
+        except e:
+            message = String(e)
+        assert_true("padding" in message, "seed " + String(seed) + ": padding error expected, got '" + message + "'")
+
+
 def test_peer_that_ignores_the_window_is_capped() raises:
     # The peer sends 6 MiB at once into a 4 MiB window. Nothing in the client
     # enforces the window, so the response cap is what bounds memory: the stream
@@ -884,6 +978,13 @@ def main() raises:
     run_test[test_preface_settings_and_window_raise_in_one_write]("preface, SETTINGS and window raise go out in one write", passed, failed)
     run_test[test_credit_is_exact_for_a_large_download]("credit matches the bytes received (10 MiB)", passed, failed)
     run_test[test_padding_is_not_data_but_is_credited]("padded DATA: content decoded, padding credited", passed, failed)
+    run_test[test_frames_cut_into_pieces_arrive_intact]("DATA frames cut into pieces arrive intact", passed, failed)
+    run_test[test_data_for_an_unknown_stream_is_skipped_in_place]("DATA for an unknown stream is skipped in place", passed, failed)
+    run_test[test_pad_length_past_the_frame_is_an_error]("Pad Length past the frame is an error", passed, failed)
+    run_test[test_frame_of_only_padding_adds_no_content]("padding-only DATA frame adds no content", passed, failed)
+    run_test[test_oversized_content_length_is_not_trusted]("oversized content-length is not trusted", passed, failed)
+    run_test[test_random_frame_layouts_arrive_intact]("random frame layouts arrive intact", passed, failed)
+    run_test[test_random_frame_layouts_ending_in_bad_padding_fail]("random layouts ending in bad padding fail", passed, failed)
     run_test[test_peer_that_ignores_the_window_is_capped]("peer that ignores the window hits the response cap", passed, failed)
     run_test[test_upload_respects_flow_control]("uploads 1 B .. 200 KB respect flow control", passed, failed)
     run_test[test_interim_response_skipped]("1xx interim response skipped", passed, failed)
