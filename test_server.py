@@ -497,6 +497,37 @@ class TestHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("X-Test-Server", "mojo-test/1.0")
             self.end_headers()
             self.wfile.write(body.encode())
+        elif self.path == "/set-cookie-two":
+            body = json.dumps({"message": "two cookies set"})
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", "first=1")
+            self.send_header("Set-Cookie", "second=2")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body.encode())
+        elif self.path == "/set-cookie-expires-past":
+            body = json.dumps({"message": "delete cookie by Expires"})
+            self.send_response(200, "OK")
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Set-Cookie", "session=; Expires=Thu, 01 Jan 1970 00:00:00 GMT")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body.encode())
+        elif self.path == "/redirect-scheme-relative":
+            self.send_response(302, "Found")
+            self.send_header("Location", "//" + self.headers.get("Host", "") + "/check-cookie")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        elif self.path == "/redirect-scheme-relative-other":
+            self.send_response(302, "Found")
+            self.send_header("Location", "//localhost:18080/check-cookie")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
         elif self.path == "/check-cookie":
             cookie = self.headers.get("Cookie", "")
             self._respond(200, "OK", {"cookie": cookie})
@@ -715,6 +746,7 @@ class TestHandler(http.server.BaseHTTPRequestHandler):
             "body": body,
             "content_type": content_type,
             "content_length": self.headers.get("Content-Length", ""),
+            "content_length_count": len(self.headers.get_all("Content-Length") or []),
         })
 
     def _handle_echo_bytes(self):

@@ -176,6 +176,12 @@ class Connection:
                 )
             elif path in ("/r307", "/r303"):
                 self.send_response(stream_id, int(path[2:]), [("location", "/whoami")], b"")
+            elif path == "/two-cookies":
+                self.send_response(stream_id, 200, [("set-cookie", "first=1"), ("set-cookie", "second=2")], b"ok")
+            elif path == "/cookie-echo":
+                self.send_response(stream_id, 200, [], st["headers"].get("cookie", "").encode())
+            elif path == "/cl-count":
+                self.send_response(stream_id, 200, [], str(st["cl_count"]).encode())
             elif path == "/rst":
                 self.conn.reset_stream(stream_id, error_code=2)
             elif path == "/hdrbig":
@@ -260,6 +266,7 @@ class Connection:
             self.streams[ev.stream_id] = {
                 "method": headers[":method"],
                 "headers": headers,
+                "cl_count": sum(1 for k, _ in ev.headers if k in ("content-length", b"content-length")),
                 "path": url.path,
                 "query": {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()},
                 "body_len": 0,
