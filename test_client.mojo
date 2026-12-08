@@ -11,7 +11,7 @@ from http_client import HttpClient, HttpHeaders, HttpResponse, Request, BasicAut
 from json import JsonValue
 from std.os import setenv
 from codecs import Codecs, accept_encoding
-from http_client import _unix_time_secs, _redirect_headers, _decode_chunked
+from http_client import _unix_time_secs, _redirect_headers, _decode_chunked, _resolve_url
 from url import parse_url
 from codecs import open_zlib
 from zlib_decompress import zlib_inflate
@@ -1934,6 +1934,154 @@ def test_accept_encoding_zstd() raises:
 
 
 # ============================================================================
+# Cookie jar and request-builder fixes (audit findings 1 to 5)
+# ============================================================================
+
+
+def test_two_set_cookie_headers_both_stored() raises:
+    """A response with two Set-Cookie headers stores both."""
+    var client = HttpClient(allow_private_ips=True)
+    _ = client.get(BASE + "/set-cookie-two")
+    assert_eq(client.cookie_count(), 2, "both cookies stored")
+    var resp = client.get(BASE + "/check-cookie")
+    assert_contains(resp.body, "first=1", "first cookie sent back")
+    assert_contains(resp.body, "second=2", "second cookie sent back")
+
+
+def test_cookie_expires_in_the_past_deletes() raises:
+    """Expires in the past (no Max-Age) removes the cookie, as a logout does."""
+    var client = HttpClient(allow_private_ips=True)
+    _ = client.get(BASE + "/set-cookie")
+    assert_eq(client.cookie_count(), 1, "cookie stored")
+    _ = client.get(BASE + "/set-cookie-expires-past")
+    assert_eq(client.cookie_count(), 0, "cookie deleted by Expires")
+    var resp = client.get(BASE + "/check-cookie")
+    assert_true(not ("session=" in resp.body), "deleted cookie is not sent")
+
+
+def _expiry_of(client: HttpClient, name: String) raises -> Int64:
+    for i in range(len(client._jar_names)):
+        if client._jar_names[i] == name:
+            return client._jar_expiries[i]
+    raise Error("cookie " + name + " not in the jar")
+
+
+def test_cookie_expires_formats() raises:
+    """RFC 1123, dashed and asctime dates all parse; a bad date is a session cookie."""
+    var client = HttpClient(allow_private_ips=True)
+    client._jar_store("example.com", "/", True, "a=1; Expires=Thu, 01 Jan 2099 00:00:00 GMT")
+    client._jar_store("example.com", "/", True, "b=1; Expires=Thursday, 01-Jan-2099 00:00:00 GMT")
+    client._jar_store("example.com", "/", True, "c=1; expires=Thu Jan  1 00:00:00 2099")
+    client._jar_store("example.com", "/", True, "d=1; Expires=tomorrow")
+    client._jar_store("example.com", "/", True, "e=1; Expires=Tue, 01 Jan 69 00:00:00 GMT")
+    assert_eq(Int(_expiry_of(client, "a")), 4070908800, "RFC 1123")
+    assert_eq(Int(_expiry_of(client, "b")), 4070908800, "dashed")
+    assert_eq(Int(_expiry_of(client, "c")), 4070908800, "asctime")
+    assert_eq(Int(_expiry_of(client, "d")), 0, "bad date is a session cookie")
+    assert_eq(Int(_expiry_of(client, "e")), 3124224000, "two-digit year 69 is 2069")
+    client._jar_store("example.com", "/", True, "f=1; Expires=Thu, 01 Jan 70 00:00:00 GMT")
+    assert_true(not _jar_has(client, "f"), "two-digit year 70 is 1970, already past")
+    client._jar_store("example.com", "/", True, "g=1; Expires=Fri, 01 Jan 1999 00:00:00 GMT")
+    assert_true(not _jar_has(client, "g"), "an old Expires is not stored")
+
+
+def test_cookie_max_age_beats_expires() raises:
+    """When both are present Max-Age decides, whichever way they disagree."""
+    var client = HttpClient(allow_private_ips=True)
+    client._jar_store("example.com", "/", True, "a=1; Max-Age=3600; Expires=Fri, 01 Jan 1999 00:00:00 GMT")
+    assert_true(_jar_has(client, "a"), "Max-Age=3600 keeps a cookie with a past Expires")
+    client._jar_store("example.com", "/", True, "b=1")
+    client._jar_store("example.com", "/", True, "b=1; Max-Age=0; Expires=Thu, 01 Jan 2099 00:00:00 GMT")
+    assert_true(not _jar_has(client, "b"), "Max-Age=0 deletes despite a future Expires")
+    client._jar_store("example.com", "/", True, "c=1; Max-Age=abc; Expires=Thu, 01 Jan 2099 00:00:00 GMT")
+    assert_eq(Int(_expiry_of(client, "c")), 4070908800, "a Max-Age without a digit is ignored")
+
+
+def test_cookie_same_name_different_path_kept_apart() raises:
+    """The jar key is name + domain + path, so /x and /y cookies of one name coexist."""
+    var client = HttpClient(allow_private_ips=True)
+    client._jar_store("example.com", "/x/a", True, "k=1; Path=/x")
+    client._jar_store("example.com", "/y/a", True, "k=2; Path=/y")
+    assert_eq(client.cookie_count(), 2, "two cookies")
+    assert_str_eq(client._jar_cookie_for("example.com", "/x/a", True), "k=1", "/x cookie")
+    assert_str_eq(client._jar_cookie_for("example.com", "/y/a", True), "k=2", "/y cookie")
+    # deleting the /x one leaves the /y one
+    client._jar_store("example.com", "/x/a", True, "k=; Path=/x; Max-Age=0")
+    assert_eq(client.cookie_count(), 1, "one left")
+    assert_str_eq(client._jar_cookie_for("example.com", "/y/a", True), "k=2", "/y cookie survives")
+    # a new value for the same path replaces it
+    client._jar_store("example.com", "/y/a", True, "k=3; Path=/y")
+    assert_eq(client.cookie_count(), 1, "same key replaced")
+    assert_str_eq(client._jar_cookie_for("example.com", "/y/a", True), "k=3", "replaced value")
+
+
+def test_cookie_default_path_is_request_directory() raises:
+    """A cookie without Path is scoped to the directory of the request path (RFC 6265 5.1.4)."""
+    var client = HttpClient(allow_private_ips=True)
+    client._jar_store("example.com", "/x/login", True, "d=1")
+    assert_str_eq(client._jar_cookie_for("example.com", "/x/other", True), "d=1", "sent inside /x")
+    assert_str_eq(client._jar_cookie_for("example.com", "/z", True), "", "not sent outside /x")
+    # a Set-Cookie without Path from the same directory deletes it
+    client._jar_store("example.com", "/x/logout", True, "d=; Max-Age=0")
+    assert_eq(client.cookie_count(), 0, "deleted from the same directory")
+    # the query is not part of the path; a top-level path gives "/"
+    client._jar_store("example.com", "/x/login?next=/a/b", True, "q=1")
+    assert_str_eq(client._jar_cookie_for("example.com", "/x/y", True), "q=1", "query ignored")
+    assert_str_eq(client._jar_cookie_for("example.com", "/z", True), "", "still scoped to /x")
+    client._jar_store("example.com", "/login", True, "r=1")
+    assert_str_eq(client._jar_cookie_for("example.com", "/z", True), "r=1", "top-level path gives /")
+
+
+def test_resolve_url_cases() raises:
+    """Redirect Location resolution: scheme-relative, case, query-only, and the old cases."""
+    assert_str_eq(_resolve_url("http://a.com/p/q", "//b.com/x"), "http://b.com/x", "scheme-relative http")
+    assert_str_eq(_resolve_url("https://a.com/p", "//b.com:8443/x"), "https://b.com:8443/x", "scheme-relative https")
+    assert_str_eq(_resolve_url("http://a.com/p", "HTTP://b.com/x"), "http://b.com/x", "upper-case scheme")
+    assert_str_eq(_resolve_url("http://a.com/p", "HttpS://b.com/x"), "https://b.com/x", "mixed-case scheme")
+    assert_str_eq(_resolve_url("http://a.com/p/q?x=1#f", "?y=2"), "http://a.com/p/q?y=2", "query only")
+    assert_str_eq(_resolve_url("http://a.com/p/q", "/abs"), "http://a.com/abs", "root-relative")
+    assert_str_eq(_resolve_url("http://a.com/p/q", "rel"), "http://a.com/p/rel", "relative")
+    assert_str_eq(_resolve_url("http://a.com", "rel"), "http://a.com/rel", "relative, no path")
+    assert_str_eq(_resolve_url("http://a.com/p", ""), "http://a.com/p", "empty")
+
+
+def test_scheme_relative_redirect_changes_host() raises:
+    """A Location of //host/path goes to that host, not to a path on the old one."""
+    var client = HttpClient(allow_private_ips=True)
+    var resp = client.get(BASE + "/redirect-scheme-relative")
+    assert_eq(resp.status_code, 200, "landed on /check-cookie")
+    assert_contains(resp.body, "cookie", "the check-cookie answer")
+
+
+def test_scheme_relative_redirect_to_other_host_is_cross_origin() raises:
+    """//other-host counts as a new origin: credentials dropped, same-host-only stops it."""
+    var client = HttpClient(allow_private_ips=True)
+    var headers = HttpHeaders()
+    headers.add("Cookie", "t=secret")
+    var resp = client.get(BASE + "/redirect-scheme-relative-other", headers)
+    assert_eq(resp.status_code, 200, "followed")
+    assert_true(not ("secret" in resp.body), "Cookie header dropped on a new host")
+    var strict = HttpClient(allow_private_ips=True)
+    strict.redirect_same_host_only = True
+    var resp2 = strict.get(BASE + "/redirect-scheme-relative-other")
+    assert_eq(resp2.status_code, 302, "redirect_same_host_only stops it")
+
+
+def test_caller_content_length_not_duplicated() raises:
+    """A caller's Content-Length replaces the client's own instead of adding a second one."""
+    var client = HttpClient(allow_private_ips=True)
+    var headers = HttpHeaders()
+    headers.add("Content-Length", "4")
+    var resp = client.post(BASE + "/echo", "abcd", headers)
+    assert_eq(resp.status_code, 200, "status")
+    assert_eq(Int(resp.json()["content_length_count"].as_int()), 1, "one Content-Length with a body")
+    var h0 = HttpHeaders()
+    h0.add("Content-Length", "0")
+    var resp0 = client.post(BASE + "/echo", "", h0)
+    assert_eq(Int(resp0.json()["content_length_count"].as_int()), 1, "one Content-Length with an empty body")
+
+
+# ============================================================================
 # Test Runner
 # ============================================================================
 
@@ -2134,6 +2282,16 @@ def main() raises:
     run_test[test_redirect_credentials_dropped_when_origin_changes]("redirect drops credentials on origin change", passed, failed)
     run_test[test_follow_redirects_disabled]("follow_redirects=False", passed, failed)
     run_test[test_redirect_same_host_only]("redirect same host only", passed, failed)
+    run_test[test_two_set_cookie_headers_both_stored]("two Set-Cookie headers both stored", passed, failed)
+    run_test[test_cookie_expires_in_the_past_deletes]("cookie Expires in the past deletes", passed, failed)
+    run_test[test_cookie_expires_formats]("cookie Expires formats", passed, failed)
+    run_test[test_cookie_max_age_beats_expires]("cookie Max-Age beats Expires", passed, failed)
+    run_test[test_cookie_same_name_different_path_kept_apart]("cookie same name different path", passed, failed)
+    run_test[test_cookie_default_path_is_request_directory]("cookie default path", passed, failed)
+    run_test[test_resolve_url_cases]("resolve_url cases", passed, failed)
+    run_test[test_scheme_relative_redirect_changes_host]("scheme-relative redirect changes host", passed, failed)
+    run_test[test_scheme_relative_redirect_to_other_host_is_cross_origin]("scheme-relative redirect is cross-origin", passed, failed)
+    run_test[test_caller_content_length_not_duplicated]("caller Content-Length not duplicated", passed, failed)
 
     # Phase 13 tests
     run_test[test_proxy_http_get]("proxy HTTP GET", passed, failed)

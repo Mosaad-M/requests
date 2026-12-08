@@ -123,6 +123,17 @@ def test_tls12_server_that_selects_h2_still_gets_h2() raises:
     assert_eq(c.connections_opened, 1, "one connection for two requests")
 
 
+def test_two_set_cookie_headers_and_caller_content_length_over_h2() raises:
+    var c = local_client()
+    assert_eq(c.get(NORMAL + "/n/1").status_code, 200, "warm-up")
+    _ = c.get(NORMAL + "/two-cookies")
+    assert_eq(c.cookie_count(), 2, "both Set-Cookie headers stored")
+    assert_str(c.get(NORMAL + "/cookie-echo").body, "first=1; second=2", "both cookies sent back")
+    var h = HttpHeaders()
+    h.add("Content-Length", "4")
+    assert_str(c.post(NORMAL + "/cl-count", "abcd", h).body, "1", "one content-length with a body")
+
+
 def test_binary_body_round_trip_over_h2() raises:
     var c = local_client()
     # The first request on a connection goes out before the server's smaller
@@ -958,6 +969,7 @@ def main() raises:
     run_test[test_single_get_over_h2]("single GET over h2", passed, failed)
     run_test[test_tls12_server_that_selects_h2_still_gets_h2]("TLS 1.2 server selecting h2 gets h2", passed, failed)
     run_test[test_binary_body_round_trip_over_h2]("binary body round trip over h2", passed, failed)
+    run_test[test_two_set_cookie_headers_and_caller_content_length_over_h2]("h2: two Set-Cookie, one Content-Length", passed, failed)
     run_test[test_get_many_in_order]("get_many: in order", passed, failed)
     run_test[test_get_many_is_concurrent]("get_many: requests overlap", passed, failed)
     run_test[test_get_many_beyond_concurrent_stream_limit]("get_many: beyond MAX_CONCURRENT_STREAMS", passed, failed)

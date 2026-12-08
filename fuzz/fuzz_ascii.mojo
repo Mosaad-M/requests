@@ -232,6 +232,10 @@ def main() raises:
     ck.append(to_list("a=b; Domain=co.uk; Path=/x; Expires=Wed, 21 Oct 2026 07:28:00 GMT"))
     ck.append(to_list("=; ; ;;; Max-Age=-1; Domain=; Path="))
     ck.append(to_list("k=v; Domain=localhost; Max-Age=99999999999999999999"))
+    ck.append(to_list("e=1; Expires=Thursday, 01-Jan-2099 00:00:00 GMT; Path=/a"))
+    ck.append(to_list("e=1; expires=Thu Jan  1 00:00:00 2099"))
+    ck.append(to_list("e=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=5"))
+    ck.append(to_list("e=1; Expires=99:99:99 32 Foo 99999; Expires=::: 1 Jan"))
     for i in range(iters):
         if i % 100000 == 0:
             print("iter " + String(i))

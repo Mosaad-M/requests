@@ -285,6 +285,14 @@ struct HttpHeaders(Copyable, Movable, Sized):
                 return self._values[i]
         return String("")
 
+    def get_all(self, key: String) -> List[String]:
+        """Every value of a header (case-insensitive), in order. Empty list if not found."""
+        var out = List[String]()
+        for i in range(len(self._keys)):
+            if _eq_ignore_case(self._keys[i], key):
+                out.append(self._values[i])
+        return out^
+
     def has(self, key: String) -> Bool:
         """Check if a header exists (case-insensitive)."""
         for i in range(len(self._keys)):
@@ -1957,8 +1965,12 @@ struct HttpClient(Movable):
             _append_str(req_buf, jar_cookie)
             _append_str(req_buf, "\r\n")
 
-        # Add extra headers
+        # Add extra headers (a caller's Content-Length would be a second one
+        # when the client wrote its own above: duplicates are a 400 on nginx)
+        var wrote_cl = len(body) > 0 or method == "POST" or method == "PUT" or method == "PATCH"
         for i in range(len(extra_headers)):
+            if wrote_cl and _eq_ignore_case(extra_headers._keys[i], "Content-Length"):
+                continue
             _append_str(req_buf, extra_headers._keys[i])
             _append_str(req_buf, ": ")
             _append_str(req_buf, extra_headers._values[i])
@@ -2001,9 +2013,8 @@ struct HttpClient(Movable):
                 parsed.body = String(unsafe_from_utf8=decoded.take())
 
         # Store Set-Cookie headers in the cookie jar
-        var set_cookie = parsed.headers.get("Set-Cookie")
-        if set_cookie.byte_length() > 0:
-            self._jar_store(url.host, url.request_path(), url.scheme == "https", set_cookie)
+        for sc in parsed.headers.get_all("Set-Cookie"):
+            self._jar_store(url.host, url.request_path(), url.scheme == "https", sc)
         return parsed^
 
     def _do_request_once(
@@ -2509,6 +2520,9 @@ struct HttpClient(Movable):
                 or name == "upgrade"
             ):
                 continue
+            # the client's own content-length (above) is computed from the body
+            if name == "content-length" and len(body) > 0:
+                continue
             h2_hdrs.append(HpackHeader(name, extra_headers._values[i]))
 
         return h2_hdrs^
@@ -2548,10 +2562,9 @@ struct HttpClient(Movable):
             resp.body = String(unsafe_from_utf8=resp_body)
 
         # ── Store Set-Cookie headers in jar ───────────────────────────────
-        var set_cookie = resp.headers.get("set-cookie")
-        if set_cookie.byte_length() > 0:
+        for sc in resp.headers.get_all("set-cookie"):
             self._jar_store(url.host, url.request_path(),
-                            url.scheme == "https", set_cookie)
+                            url.scheme == "https", sc)
 
         return resp^
 
@@ -2691,7 +2704,8 @@ struct HttpClient(Movable):
         Handles attributes:
           Max-Age=0  — delete existing cookie with same name (do not store)
           Max-Age=N  — store with expiry = now + N seconds
-          Path=/foo  — store path scope (default "/")
+          Path=/foo  — store path scope (default: directory of the request path)
+          Expires=   — absolute expiry, ignored when Max-Age is present
           Secure     — only send over HTTPS
           Domain=foo — allow subdomain matching; host_only=False
           absent     — store as session cookie (expiry = 0, never expires)
@@ -2732,7 +2746,9 @@ struct HttpClient(Movable):
         var expiry = Int64(0)   # 0 = session cookie
         var max_age_found = False
         var max_age_val = Int64(0)
-        var cookie_path = String("/")
+        var expires_found = False
+        var expires_val = Int64(0)
+        var cookie_path = _default_cookie_path(req_path)
         var secure = False
         var httponly = False
         var cookie_domain = _norm_host(host)
@@ -2777,6 +2793,7 @@ struct HttpClient(Movable):
                             negative = True
                             npos += 1
                         var age = Int64(0)
+                        var has_digit = npos < attr_end and bytes[npos] >= 48 and bytes[npos] <= 57
                         while npos < attr_end:
                             var c = bytes[npos]
                             if c < 48 or c > 57:
@@ -2785,8 +2802,10 @@ struct HttpClient(Movable):
                             npos += 1
                         if negative:
                             age = -age
-                        max_age_found = True
-                        max_age_val = age
+                        # RFC 6265 5.2.2: a Max-Age that starts with no digit is ignored
+                        if has_digit:
+                            max_age_found = True
+                            max_age_val = age
 
             # Path= (5 chars: "path=")
             if attr_len >= 5:
@@ -2804,7 +2823,22 @@ struct HttpClient(Movable):
                     if len(path_buf) > 0:
                         cookie_path = String(unsafe_from_utf8=path_buf)
                     else:
-                        cookie_path = String("/")
+                        cookie_path = _default_cookie_path(req_path)
+
+            # Expires= (8 chars: "expires=")
+            if attr_len > 8:
+                if (
+                    _lc(bytes[pos]) == 101       # e
+                    and _lc(bytes[pos+1]) == 120 # x
+                    and _lc(bytes[pos+2]) == 112 # p
+                    and _lc(bytes[pos+3]) == 105 # i
+                    and _lc(bytes[pos+4]) == 114 # r
+                    and _lc(bytes[pos+5]) == 101 # e
+                    and _lc(bytes[pos+6]) == 115 # s
+                    and bytes[pos+7] == 61       # =
+                ):
+                    expires_val = _parse_cookie_date(bytes, pos + 8, attr_end)
+                    expires_found = expires_val != 0
 
             # Domain= (7 chars: "domain=")
             if attr_len >= 7:
@@ -2911,35 +2945,49 @@ struct HttpClient(Movable):
 
             pos = attr_end + 1
 
+        # Max-Age wins when both are present (RFC 6265 5.3 step 3); an
+        # Expires in the past deletes like Max-Age=0 (how servers log out).
+        var delete_it = False
         if max_age_found:
             if max_age_val <= 0:
-                # Max-Age=0 → delete existing cookie with same name/domain
-                for i in range(len(self._jar_names)):
-                    if self._jar_domains[i] == cookie_domain and self._jar_names[i] == name:
-                        var last = len(self._jar_names) - 1
-                        if i != last:
-                            self._jar_domains[i] = self._jar_domains[last]
-                            self._jar_names[i] = self._jar_names[last]
-                            self._jar_values[i] = self._jar_values[last]
-                            self._jar_expiries[i] = self._jar_expiries[last]
-                            self._jar_paths[i] = self._jar_paths[last]
-                            self._jar_secure[i] = self._jar_secure[last]
-                            self._jar_host_only[i] = self._jar_host_only[last]
-                            self._jar_samesite[i] = self._jar_samesite[last]
-                            self._jar_httponly[i] = self._jar_httponly[last]
-                        _ = self._jar_domains.pop()
-                        _ = self._jar_names.pop()
-                        _ = self._jar_values.pop()
-                        _ = self._jar_expiries.pop()
-                        _ = self._jar_paths.pop()
-                        _ = self._jar_secure.pop()
-                        _ = self._jar_host_only.pop()
-                        _ = self._jar_samesite.pop()
-                        _ = self._jar_httponly.pop()
-                        break
-                return  # don't store a new entry
+                delete_it = True
             else:
                 expiry = _unix_time_secs() + max_age_val
+        elif expires_found:
+            if expires_val <= _unix_time_secs():
+                delete_it = True
+            else:
+                expiry = expires_val
+        if delete_it:
+            # delete the existing cookie with the same name/domain/path
+            for i in range(len(self._jar_names)):
+                if (
+                    self._jar_domains[i] == cookie_domain
+                    and self._jar_names[i] == name
+                    and self._jar_paths[i] == cookie_path
+                ):
+                    var last = len(self._jar_names) - 1
+                    if i != last:
+                        self._jar_domains[i] = self._jar_domains[last]
+                        self._jar_names[i] = self._jar_names[last]
+                        self._jar_values[i] = self._jar_values[last]
+                        self._jar_expiries[i] = self._jar_expiries[last]
+                        self._jar_paths[i] = self._jar_paths[last]
+                        self._jar_secure[i] = self._jar_secure[last]
+                        self._jar_host_only[i] = self._jar_host_only[last]
+                        self._jar_samesite[i] = self._jar_samesite[last]
+                        self._jar_httponly[i] = self._jar_httponly[last]
+                    _ = self._jar_domains.pop()
+                    _ = self._jar_names.pop()
+                    _ = self._jar_values.pop()
+                    _ = self._jar_expiries.pop()
+                    _ = self._jar_paths.pop()
+                    _ = self._jar_secure.pop()
+                    _ = self._jar_host_only.pop()
+                    _ = self._jar_samesite.pop()
+                    _ = self._jar_httponly.pop()
+                    break
+            return  # don't store a new entry
 
         # Purge expired cookies before inserting (S11)
         var now_purge = _unix_time_secs()
@@ -2973,7 +3021,11 @@ struct HttpClient(Movable):
 
         # Update if name already exists for this domain, else append
         for i in range(len(self._jar_names)):
-            if self._jar_domains[i] == cookie_domain and self._jar_names[i] == name:
+            if (
+                self._jar_domains[i] == cookie_domain
+                and self._jar_names[i] == name
+                and self._jar_paths[i] == cookie_path
+            ):
                 self._jar_values[i] = value
                 self._jar_expiries[i] = expiry
                 self._jar_paths[i] = cookie_path
@@ -4104,28 +4156,36 @@ def _resolve_url(base_url: String, location: String) raises -> String:
     if location.byte_length() >= 7:
         var h = loc_bytes
         if (
-            h[0] == UInt8(ord("h"))
-            and h[1] == UInt8(ord("t"))
-            and h[2] == UInt8(ord("t"))
-            and h[3] == UInt8(ord("p"))
+            _lc(h[0]) == UInt8(ord("h"))
+            and _lc(h[1]) == UInt8(ord("t"))
+            and _lc(h[2]) == UInt8(ord("t"))
+            and _lc(h[3]) == UInt8(ord("p"))
         ):
             if h[4] == UInt8(ord(":")) and h[5] == UInt8(ord("/")) and h[6] == UInt8(ord("/")):
                 is_abs = True
             elif (
                 location.byte_length() >= 8
-                and h[4] == UInt8(ord("s"))
+                and _lc(h[4]) == UInt8(ord("s"))
                 and h[5] == UInt8(ord(":"))
                 and h[6] == UInt8(ord("/"))
                 and h[7] == UInt8(ord("/"))
             ):
                 is_abs = True
     if is_abs:
-        return location
+        # parse_url wants a lower-case scheme (RFC 3986: schemes are case-insensitive)
+        var abs_buf = List[UInt8](capacity=len(loc_bytes))
+        var in_scheme = True
+        for k in range(len(loc_bytes)):
+            if in_scheme and loc_bytes[k] == UInt8(ord(":")):
+                in_scheme = False
+            abs_buf.append(_lc(loc_bytes[k]) if in_scheme else loc_bytes[k])
+        return String(unsafe_from_utf8=abs_buf)
 
     # Extract origin (scheme://host[:port]) from base_url
     # Find "://" then find next "/" after that
     var base_bytes = base_url.as_bytes()
     var origin_end = -1
+    var scheme_end = 0
     var i = 0
     while i < len(base_bytes) - 2:
         if (
@@ -4134,6 +4194,7 @@ def _resolve_url(base_url: String, location: String) raises -> String:
             and base_bytes[i + 2] == UInt8(ord("/"))
         ):
             # Skip "://" then find next "/"
+            scheme_end = i
             var j = i + 3
             while j < len(base_bytes):
                 if base_bytes[j] == UInt8(ord("/")):
@@ -4154,18 +4215,41 @@ def _resolve_url(base_url: String, location: String) raises -> String:
         origin_buf.append(base_bytes[k])
     var origin = String(unsafe_from_utf8=origin_buf)
 
+    # Scheme-relative (//host/path): keep the base scheme, take everything else
+    if len(loc_bytes) >= 2 and loc_bytes[0] == UInt8(ord("/")) and loc_bytes[1] == UInt8(ord("/")):
+        var scheme_buf = List[UInt8](capacity=scheme_end + 1)
+        for k in range(scheme_end + 1):
+            scheme_buf.append(base_bytes[k])
+        return String(unsafe_from_utf8=scheme_buf) + location
+
     # Root-relative path (starts with /)
     if loc_bytes[0] == UInt8(ord("/")):
         return origin + location
 
+    # The base's own query and fragment are not part of its path
+    var base_end = len(base_bytes)
+    for k in range(origin_end, len(base_bytes)):
+        if base_bytes[k] == UInt8(ord("?")) or base_bytes[k] == UInt8(ord("#")):
+            base_end = k
+            break
+
+    # Query only (?x=1): the base path with a new query
+    if loc_bytes[0] == UInt8(ord("?")):
+        var q_buf = List[UInt8](capacity=base_end)
+        for k in range(base_end):
+            q_buf.append(base_bytes[k])
+        return String(unsafe_from_utf8=q_buf) + location
+
     # Relative path — strip last component from base_url path
-    var base_path_end = base_url.byte_length()
-    var j = len(base_bytes) - 1
+    var base_path_end = base_end
+    var j = base_end - 1
     while j >= origin_end:
         if base_bytes[j] == UInt8(ord("/")):
             base_path_end = j + 1
             break
         j -= 1
+    if base_end == origin_end:
+        return origin + "/" + location  # a base with no path: http://host
     var prefix_buf = List[UInt8](capacity=base_path_end)
     for k in range(base_path_end):
         prefix_buf.append(base_bytes[k])
@@ -4206,6 +4290,116 @@ def _eq_ignore_case(a: String, b: String) -> Bool:
         if ca != cb:
             return False
     return True
+
+
+def _default_cookie_path(req_path: String) -> String:
+    """RFC 6265 5.1.4: the request path up to (not including) its last '/', or "/"."""
+    var b = req_path.as_bytes()
+    var n = len(b)
+    for i in range(n):
+        if b[i] == UInt8(63) or b[i] == UInt8(35):  # '?' or '#'
+            n = i
+            break
+    if n == 0 or b[0] != UInt8(47):
+        return String("/")
+    var last = 0
+    for i in range(n):
+        if b[i] == UInt8(47):
+            last = i
+    if last == 0:
+        return String("/")
+    var buf = List[UInt8](capacity=last)
+    for i in range(last):
+        buf.append(b[i])
+    return String(unsafe_from_utf8=buf)
+
+
+def _cookie_digits(b: Span[Byte, _], i: Int, end: Int, mut val: Int) -> Int:
+    """Count the digits at b[i:end]; val gets the value of the first four."""
+    var n = 0
+    val = 0
+    while i + n < end and b[i + n] >= 48 and b[i + n] <= 57:
+        if n < 4:
+            val = val * 10 + Int(b[i + n] - 48)
+        n += 1
+    return n
+
+
+def _parse_cookie_date(b: Span[Byte, _], start: Int, end: Int) -> Int64:
+    """Unix time of a cookie date (RFC 6265 5.1.1), 0 if it cannot be parsed.
+
+    Reads the token forms of RFC 1123 (`Thu, 01 Jan 2099 00:00:00 GMT`), the
+    dashed form and asctime alike. A date at or before the epoch returns -1
+    (already past), so 0 only ever means "no date".
+    """
+    var months = "janfebmaraprmayjunjulaugsepoctnovdec".as_bytes()
+    var day = -1
+    var month = 0
+    var year = -1
+    var hh = -1
+    var mm = 0
+    var ss = 0
+    var i = start
+    while i < end:
+        var t_end = i
+        while t_end < end:
+            var d = b[t_end]
+            if not (
+                (d >= 48 and d <= 58) or (d >= 65 and d <= 90)
+                or (d >= 97 and d <= 122) or d >= 128
+            ):
+                break
+            t_end += 1
+        if t_end == i:
+            i += 1  # a delimiter
+            continue
+        var v = 0
+        var n = _cookie_digits(b, i, t_end, v)
+        if hh < 0 and n >= 1 and n <= 2 and i + n < t_end and b[i + n] == 58:
+            var m2 = 0
+            var n2 = _cookie_digits(b, i + n + 1, t_end, m2)
+            var p = i + n + 1 + n2
+            if n2 >= 1 and n2 <= 2 and p < t_end and b[p] == 58:
+                var s2 = 0
+                var n3 = _cookie_digits(b, p + 1, t_end, s2)
+                if n3 >= 1 and n3 <= 2:
+                    hh = v
+                    mm = m2
+                    ss = s2
+        elif day < 0 and n >= 1 and n <= 2:
+            day = v
+        elif month == 0 and n == 0 and t_end - i >= 3:
+            for k in range(12):
+                if (
+                    _lc(b[i]) == months[3 * k]
+                    and _lc(b[i + 1]) == months[3 * k + 1]
+                    and _lc(b[i + 2]) == months[3 * k + 2]
+                ):
+                    month = k + 1
+                    break
+        elif year < 0 and n >= 2 and n <= 4:
+            year = v
+        i = t_end
+    if hh < 0 or day < 1 or day > 31 or month == 0 or year < 0:
+        return 0
+    if year >= 70 and year <= 99:
+        year += 1900
+    elif year <= 69:
+        year += 2000
+    if year < 1601 or hh > 23 or mm > 59 or ss > 59:
+        return 0
+    # days since 1970-01-01 (Howard Hinnant's days_from_civil; year >= 1601)
+    var y = year - 1 if month <= 2 else year
+    var era = y // 400
+    var yoe = y - era * 400
+    var mp = month - 3 if month > 2 else month + 9
+    var doy = (153 * mp + 2) // 5 + day - 1
+    var doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
+    var days = Int64(era * 146097 + doe - 719468)
+    var t = days * 86400 + Int64(hh * 3600 + mm * 60 + ss)
+    if t <= 0:
+        return -1
+    return t
 
 
 def _path_matches(req_path: String, cookie_path: String) -> Bool:
