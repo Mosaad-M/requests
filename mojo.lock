@@ -3,10 +3,10 @@
   "packages": [
     {
       "name": "tls",
-      "version": "1.14.0",
-      "source_url": "https://github.com/Mosaad-M/tls/archive/refs/tags/v1.14.0.tar.gz",
-      "sha256": "dc88aa80036dd746d7b1753c2d2d34d2773148fc6ef0a5aaf401a52afbd554e5",
-      "install_path": "/Users/myronmosaad/.mojo/packages/tls/1.14.0"
+      "version": "1.14.1",
+      "source_url": "https://github.com/Mosaad-M/tls/archive/refs/tags/v1.14.1.tar.gz",
+      "sha256": "32b2e17480fcc7e093a64bc3bb35deb28ba730f3527c67701945f9fcfb588b1e",
+      "install_path": "/Users/myronmosaad/.mojo/packages/tls/1.14.1"
     },
     {
       "name": "tcp",
@@ -24,10 +24,10 @@
     },
     {
       "name": "json",
-      "version": "3.1.0",
-      "source_url": "https://github.com/Mosaad-M/json/archive/refs/tags/v3.1.0.tar.gz",
-      "sha256": "34ed085dd4a3ce67a2b338f50e4aeac4be7c51cdb5d78687ef41b2b10425feeb",
-      "install_path": "/Users/myronmosaad/.mojo/packages/json/3.1.0"
+      "version": "3.1.1",
+      "source_url": "https://github.com/Mosaad-M/json/archive/refs/tags/v3.1.1.tar.gz",
+      "sha256": "8abbaee77265939b5a5b021e48a01df9b186ed7d26340bf257ba2c447922a465",
+      "install_path": "/Users/myronmosaad/.mojo/packages/json/3.1.1"
     }
   ]
 }
