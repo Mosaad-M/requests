@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 A **pure-Mojo HTTP client** with no Python interop, no C wrappers and no OpenSSL. HTTP/1.1 and HTTP/2 (negotiated by ALPN over TLS), GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS, JSON responses, cookies, redirects, an HTTP CONNECT proxy, transparent gzip/deflate/zstd/brotli decompression.
 
-Mojo `>=1.2.0` (stable channel `https://conda.modular.com/max`), managed with **pixi**. Packages are published as `requests` in the [mojo-pkg](https://github.com/Mosaad-M/mojo-pkg) registry (`mojoproject.toml` is the package manifest; `pixi.toml` is the dev environment). Releases are git tags `vX.Y.Z`; the registry entry lives in `mojo-pkg-index`.
+Mojo `>=1.2.0`, tested on 1.2.0 and 1.3.0 (needs tls >= 1.14.1 and json >= 3.1.1 on 1.3.0; stable channel `https://conda.modular.com/max`), managed with **pixi**. Packages are published as `requests` in the [mojo-pkg](https://github.com/Mosaad-M/mojo-pkg) registry (`mojoproject.toml` is the package manifest; `pixi.toml` is the dev environment). Releases are git tags `vX.Y.Z`; the registry entry lives in `mojo-pkg-index`.
 
 ## Ecosystem
 
